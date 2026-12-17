@@ -13,10 +13,16 @@ __call__. Everything is a torch tensor with one entry per env, on the GPU. Usefu
     env.t             step within the episode (N,)
     env.qpos/qvel     raw MuJoCo state views (N, nq) / (N, nv)
 
+    env.cube_quat     cube orientation (N, 4), w x y z
+
 Per-episode state (e.g. "bonus already paid") goes in `state_init`; it's reset automatically when an episode ends.
-`metrics` returned by __call__ are summed per episode and logged; "grasp" and "success" become grasp/success rates.
+`metrics` returned by __call__ are summed per episode and logged; "grasp" and "success" become grasp/success rates,
+and "stage1".."stage6" (if returned, 1 on the step a stage is first reached) become per-stage rates.
+
+A reward can also change the task by setting `episode_length`, `cube_start` and `goal` (see Reward). The Warp env,
+the SB3 adapter and eval_sb3.py all apply them, so a policy is trained and evaluated on the same task.
 """
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 import torch
 
@@ -32,6 +38,10 @@ def register(name: str):
 
 class Reward:
     state_init: Dict[str, float] = {}
+    # Task settings; None keeps SoFetchEnv's standard task (100 steps of 40 ms, cube at (0.25, -0.25), goal (-0.2, -0.25, 0.1))
+    episode_length: Optional[int] = None
+    cube_start: Optional[Tuple[float, float]] = None     # cube centre x, y at reset (it rests on the floor)
+    goal: Optional[Tuple[float, float, float]] = None    # fixed goal position
 
     def __init__(self, env):
         self.env = env
@@ -92,3 +102,138 @@ class LegacyReward(Reward):
         st["target_avail"] = st["target_avail"] * (~success)
         return reward, {"grasp": grasped.float(), "success": success.float(),
                         "rew_jaw_center_to_object": rew_jaw, "rew_object_to_target": rew_tgt}
+
+
+def quat_to_axes(q: torch.Tensor) -> torch.Tensor:
+    """(N, 4) w x y z quaternions -> (N, 3, 3) rotation matrices; column i is the body's i-th axis in world frame."""
+    w, x, y, z = q.unbind(-1)
+    return torch.stack([
+        torch.stack([1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)], -1),
+        torch.stack([2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)], -1),
+        torch.stack([2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)], -1)], -2)
+
+
+@register("staged")
+class StagedReward(Reward):
+    """Pick and place in six stages. Each step pays (the highest stage whose condition holds right now) + (progress
+    towards the next stage, 0..1), so the reward runs from 0 to 7 and every stage is worth more than any amount of
+    progress in the one before. Stages are checked against the current state, so dropping the cube drops the reward.
+
+      0 -> 1  reach     the cube is within 4 cm of the point between the jaws         progress: closer
+      1 -> 2  line up   jaws parallel to a pair of cube faces (within ~18 deg), open wider than the cube (4.5 cm),
+                        cube centred between them                                    progress: turn parallel + open
+      2 -> 3  grip      jaws closed onto the cube: gap 3.3-4.5 cm (the 4 cm cube stops them), still parallel and
+                        centred                                                      progress: centre + close
+      3 -> 4  lift      gripped, cube 3 cm off the floor                               progress: height
+      4 -> 5  carry     gripped, lifted at some point, cube within 3 cm of the goal (x, y)   progress: closer
+      5 -> 6  put down  carried, then released (jaws open again), cube on the floor at the goal and upright
+                        (a face flat on the floor)                                   progress (in 5): lower it
+
+    Task: the cube starts at (0.18, -0.20), 24 cm from the base axis, because at the standard start (32 cm) the jaws
+    can't reach around it parallel to its faces. The goal is on the floor at (-0.2, -0.25), since the cube is put
+    down. Episodes are 200 steps (8 s); a scripted pick-and-place takes ~115. tests/test_staged_reward.py runs that
+    script and checks the stages are reached in order."""
+    episode_length = 200
+    cube_start = (0.18, -0.20)
+    goal = (-0.2, -0.25, 0.02)
+    state_init = {"lifted": 0.0, "carried": 0.0, **{f"seen{k}": 0.0 for k in range(1, 7)}}
+
+    rest_z = 0.02          # cube centre height resting on the floor (half its 4 cm width)
+    near = 0.04            # cube centre to the jaws' midpoint
+    centred = 0.01         # cube centre off the jaws' midpoint along the closing direction
+    parallel = 0.95        # |closing direction . a cube axis|; 1 = exactly parallel
+    open_gap = 0.045       # jaws open wider than the cube
+    gripped_gap = 0.033    # the gap when closed on the cube is ~3.9 cm; with nothing between it closes to ~1.8 cm
+    lift = 0.03
+    over_goal = 0.03
+    on_floor = 0.005
+    upright = 0.97
+
+    def __call__(self):
+        e, st = self.env, self.state
+        cube, top, bottom = e.cube_pos, e.jaw_top, e.jaw_bottom
+        gap = top - bottom
+        width = torch.linalg.norm(gap, dim=-1)
+        closing = gap / width.clamp(min=1e-6)[:, None]
+        rel = cube - 0.5 * (top + bottom)
+        dist = torch.linalg.norm(rel, dim=-1)
+        off_centre = (rel * closing).sum(-1).abs()
+        axes = quat_to_axes(e.cube_quat)
+        align = (axes * closing[:, :, None]).sum(1).abs().amax(-1)
+        flat = axes[:, 2, :].abs().amax(-1)              # 1 when a cube face is flat on the floor
+        height = cube[:, 2] - self.rest_z
+        to_goal = torch.linalg.norm(cube[:, :2] - e.goal[:, :2], dim=-1)
+
+        near = dist < self.near
+        lined_up = near & (align > self.parallel) & (off_centre < 1.5 * self.centred)
+        ready = lined_up & (width > self.open_gap)
+        gripped = lined_up & (off_centre < self.centred) & (width > self.gripped_gap) & (width <= self.open_gap)
+        lifted = gripped & (height > self.lift)
+        st["lifted"] = torch.maximum(st["lifted"], lifted.float())
+        over = gripped & (st["lifted"] > 0) & (to_goal < self.over_goal)
+        st["carried"] = torch.maximum(st["carried"], over.float())
+        placed = ((st["carried"] > 0) & ~gripped & (width > self.open_gap) & (to_goal < self.over_goal)
+                  & (height < self.on_floor) & (flat > self.upright))
+
+        c = lambda x: x.clamp(0, 1)
+        progress = [
+            1 - torch.tanh(dist / 0.2),                                                            # 0: reach
+            0.5 * c((align - 0.7) / (self.parallel - 0.7)) + 0.5 * c((width - 0.02) / (self.open_gap + 0.005 - 0.02)),
+            0.5 * c((self.near - dist) / 0.015) + 0.5 * c((0.057 - width) / (0.057 - self.open_gap)),  # 2: grip
+            c(height / self.lift),                                                                 # 3: lift
+            1 - torch.tanh(to_goal / 0.2),                                                         # 4: carry
+            1 - c(height / self.lift),                                                             # 5: lower
+            torch.ones_like(dist)]                                                                 # 6: done
+        stage = torch.zeros_like(dist, dtype=torch.long)
+        for k, cond in enumerate((near, ready, gripped, lifted, over, placed), start=1):
+            stage = torch.where(cond, torch.full_like(stage, k), stage)
+        reward = stage.float() + torch.stack(progress, 1).gather(1, stage[:, None])[:, 0]
+
+        metrics = {}
+        for k in range(1, 7):
+            first = (stage >= k) & (st[f"seen{k}"] == 0)
+            st[f"seen{k}"] = torch.maximum(st[f"seen{k}"], first.float())
+            metrics[f"stage{k}"] = first.float()
+        metrics["grasp"], metrics["success"] = metrics["stage3"], metrics["stage6"]
+        metrics["rew_jaw_center_to_object"], metrics["rew_object_to_target"] = -dist, -torch.linalg.norm(cube - e.goal, dim=-1)
+        return reward, metrics
+
+
+class SoFetchEnvView:
+    """A CPU SoFetchEnv's state with the attributes a Reward reads (one env), so a reward can score SoFetchEnv
+    episodes: eval_sb3.py uses it for rewards that have no SoFetchEnv version, and tests use it."""
+
+    def __init__(self, env):
+        self.e, self.num_envs, self.device = env, 1, torch.device("cpu")
+        m = env.model
+        adr = m.joint("object:joint").qposadr[0]
+        self._obj = slice(adr, adr + 7)
+        self._sites = {n: m.site(n).id for n in ("jaw_site", "jaw_top_site", "jaw_bottom_site")}
+        self._pads = [m.geom(f"{s}_jaw_pad_{i}").id for s in ("fixed", "moving") for i in (3, 4)]
+
+    def _t(self, x):
+        return torch.tensor(x[None], dtype=torch.float64)
+
+    cube_pos = property(lambda s: s._t(s.e.data.qpos[s._obj][:3]))
+    cube_quat = property(lambda s: s._t(s.e.data.qpos[s._obj][3:]))
+    jaw_pos = property(lambda s: s._t(s.e.data.site_xpos[s._sites["jaw_site"]]))
+    jaw_top = property(lambda s: s._t(s.e.data.site_xpos[s._sites["jaw_top_site"]]))
+    jaw_bottom = property(lambda s: s._t(s.e.data.site_xpos[s._sites["jaw_bottom_site"]]))
+    goal = property(lambda s: s._t(s.e.goal))
+
+    @property
+    def pad_mid(self):
+        p = self.e.data.geom_xpos[self._pads]
+        return self._t(0.5 * (p[:2].mean(0) + p[2:].mean(0)))
+
+
+def apply_task(env, reward: str) -> None:
+    """Sets a CPU SoFetchEnv up for the task a reward asks for (episode length, cube start, goal). Call before reset."""
+    r = REWARDS[reward]
+    if r.episode_length:
+        env.MAX_TIMESTEPS = r.episode_length
+    if r.cube_start:
+        env.initial_cube_position = env.initial_cube_position.copy()
+        env.initial_cube_position[:2] = r.cube_start
+    if r.goal:
+        env.FIXED_GOAL = list(r.goal)

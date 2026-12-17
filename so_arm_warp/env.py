@@ -1,7 +1,8 @@
 """
 Batched fetch env on MuJoCo Warp: N worlds on one GPU, state exposed as zero-copy torch tensors.
 
-Same task as SoFetchEnv: 31-value observation (same layout), 100-step episodes, fixed goal by default.
+Same task as SoFetchEnv: 31-value observation (same layout), 100-step episodes, fixed goal by default. A reward can ask
+for a different episode length, cube start or goal (Reward.episode_length / cube_start / goal in rewards.py).
 Actions are continuous in [-1, 1] per motor, mapped to the actuator control range exactly as SoFetchEnv maps its
 11 discrete bins (absolute position control). Rewards come from so_arm_warp.rewards.
 """
@@ -19,11 +20,16 @@ from .rewards import REWARDS
 
 class FetchWarpEnv:
     def __init__(self, num_envs: int, physics: PhysicsConfig = PhysicsConfig(), reward: str = "default",
-                 episode_length: int = 100, fixed_goal: Optional[Sequence[float]] = FIXED_GOAL,
-                 goal_low=GOAL_MIN, goal_high=GOAL_MAX, device: Optional[str] = None, seed: int = 0):
+                 episode_length: Optional[int] = None, fixed_goal="task", goal_low=GOAL_MIN, goal_high=GOAL_MAX,
+                 device: Optional[str] = None, seed: int = 0):
+        """episode_length None and fixed_goal "task" take the reward's task settings (else 100 steps, FIXED_GOAL);
+        fixed_goal None draws a random goal per episode."""
         import warp as wp
         self.wp = wp
-        self.num_envs, self.episode_length = num_envs, episode_length
+        task = REWARDS[reward]
+        if isinstance(fixed_goal, str):
+            fixed_goal = task.goal or FIXED_GOAL
+        self.num_envs, self.episode_length = num_envs, episode_length or task.episode_length or 100
         self.batch = WarpBatch(physics, num_envs, device=device)
         m = self.m = self.batch.m
         self.device = torch.device("cuda", self.batch.device.ordinal) if self.batch.device.is_cuda else torch.device("cpu")
@@ -42,6 +48,8 @@ class FetchWarpEnv:
         lo, hi = t(m.actuator_ctrlrange[:, 0], torch.float32), t(m.actuator_ctrlrange[:, 1], torch.float32)
         self._lo, self._hi, self._center, self._half = lo, hi, (lo + hi) / 2, (hi - lo) / 2
         self._q0, self._v0, self._c0 = (t(x, torch.float32) for x in (self.batch.q0, self.batch.v0, self.batch.c0))
+        if task.cube_start:                            # the settled cube rests on the floor, so moving it in x, y is fine
+            self._q0[self._i_obj[:2]] = t(task.cube_start, torch.float32)
         # jaw / pad positions at the reset state (Warp's derived quantities aren't recomputed until the next step)
         d = mujoco.MjData(m); d.qpos[:] = self.batch.q0; mujoco.mj_kinematics(m, d)
         self._jaw0 = t(d.site_xpos[idx.jaw_site], torch.float32)
@@ -63,6 +71,10 @@ class FetchWarpEnv:
     @property
     def cube_pos(self):
         return self.qpos[:, self._i_obj[:3]]
+
+    @property
+    def cube_quat(self):
+        return self.qpos[:, self._i_obj[3:7]]
 
     @property
     def jaw_pos(self):
