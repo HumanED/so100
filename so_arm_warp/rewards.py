@@ -124,14 +124,15 @@ class StagedReward(Reward):
     half the progress is for not pressing the arm joints against something (command past the actual angle), so
     letting off is rewarded but gripping never pays less than straddling the cube.
     Distances to the gripper are measured from jaw_site, on the fixed jaw, so opening the jaws doesn't move it.
+    Height is the cube's lowest corner above the floor, so tipping the cube on an edge doesn't count as lifting.
 
       0 -> 1  reach        the cube is within 4 cm of jaw_site               progress: closer (70%) + jaws open (30%)
       1 -> 2  line up      jaws parallel to a pair of cube faces (within ~25 deg), open wider than the cube, cube
                            centred between them (1.5 cm)                     progress: turn parallel + open + centre
       2 -> 3  grip         jaws squeezing the cube: gap 3.3-4.05 cm (the 4 cm cube stops them at ~3.85 when
                            squeezed), still parallel and centred             progress: centre + close
-      3 -> 4  off floor    gripped, cube 5 mm up                   progress: height (per 5 mm) + not pressing
-      4 -> 5  lift         gripped, cube 3 cm up                             progress: height (per 3 cm)
+      3 -> 4  off floor    gripped, whole cube 5 mm up             progress: height (per 5 mm) + not pressing
+      4 -> 5  lift         gripped, whole cube 3 cm up                       progress: height (per 3 cm)
       5 -> 6  carry        gripped, lifted at some point, cube within 3 cm of the goal (x, y)   progress: closer
       6 -> 7  put down     carried, then released (no longer squeezing), cube on the floor at the goal and upright
                            (a face flat on the floor)                        progress (in 6): lower it
@@ -152,7 +153,9 @@ class StagedReward(Reward):
       v6  pressing penalty only while holding: it then straddled the cube at 4.33 cm instead of squeezing (grip
           minus the penalty paid less than straddling) and still pressed the shoulder 3.7 rad; 50-70% grip, no lift
       v7  holding on the floor paid ~4/step against ~5 for a 3 cm lift: new "off floor" stage at 5 mm, growing stage
-          values, and the pressing penalty replaced by "not pressing" progress inside stage 3"""
+          values, and the pressing penalty replaced by "not pressing" progress inside stage 3
+      v7 resumed from v4: ~99% "off floor" by tipping the cube ~30 deg in the jaws with one edge still on the floor
+          (the centre rises 2 cm x (cos 30 + sin 30 - 1) = 7.3 mm) -> height is the lowest corner (v8)"""
     episode_length = 200
     cube_start = (0.18, -0.20)
     goal = (-0.2, -0.25, 0.02)
@@ -160,14 +163,14 @@ class StagedReward(Reward):
     STAGE_VALUES = (0.0, 1.0, 3.0, 4.0, 6.0, 9.0, 13.0, 18.0)
     state_init = {"gripped": 0.0, "lifted": 0.0, "carried": 0.0, **{f"seen{k}": 0.0 for k in range(1, 8)}}
 
-    rest_z = 0.02          # cube centre height resting on the floor (half its 4 cm width)
+    half = 0.02            # half the cube's 4 cm width
     near = 0.04            # cube centre to jaw_site (~2.5 cm when gripped)
     centred = 0.01         # cube centre off the jaws' midpoint along the closing direction
     parallel = 0.90        # |closing direction . a cube axis| (cos 25 deg); 1 = exactly parallel
     open_gap = 0.045       # jaws open wider than the cube
     gripped_gap = 0.033    # the gap squeezing the cube is ~3.85 cm; with nothing between it closes to ~1.8 cm
     squeeze_gap = 0.0405   # at most this gap counts as gripping; 4.1-4.4 cm just straddles the cube without force
-    off_floor = 0.005      # first lift milestone: a gripped cube resting on the floor sits within ~1 mm of rest_z
+    off_floor = 0.005      # first lift milestone: a gripped cube resting on the floor has its lowest corner within ~1 mm
     lift = 0.03
     over_goal = 0.03
     on_floor = 0.005
@@ -189,7 +192,7 @@ class StagedReward(Reward):
         axes = quat_to_axes(e.cube_quat)
         align = (axes * closing[:, :, None]).sum(1).abs().amax(-1)
         flat = axes[:, 2, :].abs().amax(-1)              # 1 when a cube face is flat on the floor
-        height = cube[:, 2] - self.rest_z
+        height = cube[:, 2] - self.half * axes[:, 2, :].abs().sum(-1)   # lowest corner above the floor; 0 at rest
         to_goal = torch.linalg.norm(cube[:, :2] - e.goal[:, :2], dim=-1)
 
         near = dist < self.near

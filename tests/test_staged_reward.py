@@ -95,6 +95,27 @@ def test_dropping_the_cube_mid_carry_loses_the_stage():
     assert rewards[-1] < 5
 
 
+def test_tipping_the_cube_on_an_edge_is_not_lifting():
+    """The trained v7 policy "lifted" by gripping the cube tipped ~30 deg with one edge on the floor (centre 7.3 mm up)."""
+    from types import SimpleNamespace
+    tilt = np.radians(30)
+    def stage4(raise_by):
+        centre_z = 0.02 * (np.cos(tilt) + np.sin(tilt)) + raise_by        # edge on the floor when raise_by = 0
+        cube = torch.tensor([[0.18, -0.20, centre_z]], dtype=torch.float64)
+        quat = torch.tensor([[np.cos(tilt / 2), np.sin(tilt / 2), 0, 0]], dtype=torch.float64)   # about x
+        t = lambda v: torch.tensor([v], dtype=torch.float64)
+        env = SimpleNamespace(num_envs=1, device=torch.device("cpu"), cube_pos=cube, cube_quat=quat,
+                              jaw_bottom=cube + t([-0.0195, 0, 0]), jaw_top=cube + t([0.0195, 0, 0]),   # squeezing along x
+                              jaw_pos=cube + t([-0.0195, 0, 0.015]), goal=t([-0.2, -0.25, 0.02]),
+                              arm_servo_error=torch.zeros(1, 5, dtype=torch.float64))
+        fn = REWARDS["staged"](env)
+        _, m = fn()
+        assert m["stage3"][0] == 1                                         # it is a grip
+        return bool(m["stage4"][0])
+    assert not stage4(0.0)            # tipped, edge down: centre 7.3 mm up, lowest corner on the floor
+    assert stage4(0.006)              # the whole cube 6 mm up
+
+
 def test_warp_physics_pick_place():
     """Same script in FetchWarpEnv (original_20it, the training physics), on CPU: task settings applied, all stages."""
     pytest.importorskip("mujoco_warp")
