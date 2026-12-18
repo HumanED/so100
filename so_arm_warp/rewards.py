@@ -116,12 +116,13 @@ def quat_to_axes(q: torch.Tensor) -> torch.Tensor:
 @register("staged")
 class StagedReward(Reward):
     """Pick and place in six stages. Each step pays (the highest stage whose condition holds right now) + (progress
-    towards the next stage, 0..1), so the reward runs from 0 to 7 and every stage is worth more than any amount of
-    progress in the one before. Stages are checked against the current state, so dropping the cube drops the reward.
+    towards the next stage, 0..1), plus `line_up_bonus` from stage 2 on, so the reward runs from 0 to 8 and every stage
+    is worth more than any amount of progress in the one before. Stages are checked against the current state, so
+    dropping the cube drops the reward.
 
       0 -> 1  reach     the cube is within 4 cm of the point between the jaws         progress: closer
-      1 -> 2  line up   jaws parallel to a pair of cube faces (within ~18 deg), open wider than the cube (4.5 cm),
-                        cube centred between them                                    progress: turn parallel + open
+      1 -> 2  line up   jaws parallel to a pair of cube faces (within ~25 deg), open wider than the cube (4.5 cm),
+                        cube centred between them (1.5 cm)              progress: turn parallel + open + centre
       2 -> 3  grip      jaws closed onto the cube: gap 3.3-4.5 cm (the 4 cm cube stops them), still parallel and
                         centred                                                      progress: centre + close
       3 -> 4  lift      gripped, cube 3 cm off the floor                               progress: height
@@ -132,7 +133,11 @@ class StagedReward(Reward):
     Task: the cube starts at (0.18, -0.20), 24 cm from the base axis, because at the standard start (32 cm) the jaws
     can't reach around it parallel to its faces. The goal is on the floor at (-0.2, -0.25), since the cube is put
     down. Episodes are 200 steps (8 s); a scripted pick-and-place takes ~115. tests/test_staged_reward.py runs that
-    script and checks the stages are reached in order."""
+    script and checks the stages are reached in order.
+
+    v2 (after the first 40-min run stalled at line-up, ~5% of episodes, while 94% of lined-up episodes went on to grip):
+    centring is now part of stage 1's progress (before, a policy could max stage 1 hovering off-centre), the line-up
+    pays an extra +1 (it was only ~+0.3 over a maxed stage 1), and "parallel" is 25 deg instead of 18."""
     episode_length = 200
     cube_start = (0.18, -0.20)
     goal = (-0.2, -0.25, 0.02)
@@ -141,13 +146,14 @@ class StagedReward(Reward):
     rest_z = 0.02          # cube centre height resting on the floor (half its 4 cm width)
     near = 0.04            # cube centre to the jaws' midpoint
     centred = 0.01         # cube centre off the jaws' midpoint along the closing direction
-    parallel = 0.95        # |closing direction . a cube axis|; 1 = exactly parallel
+    parallel = 0.90        # |closing direction . a cube axis| (cos 25 deg); 1 = exactly parallel
     open_gap = 0.045       # jaws open wider than the cube
     gripped_gap = 0.033    # the gap when closed on the cube is ~3.9 cm; with nothing between it closes to ~1.8 cm
     lift = 0.03
     over_goal = 0.03
     on_floor = 0.005
     upright = 0.97
+    line_up_bonus = 1.0    # extra for stage 2 and above, so lining up clearly beats hovering beside the cube
 
     def __call__(self):
         e, st = self.env, self.state
@@ -178,7 +184,8 @@ class StagedReward(Reward):
         c = lambda x: x.clamp(0, 1)
         progress = [
             1 - torch.tanh(dist / 0.2),                                                            # 0: reach
-            0.5 * c((align - 0.7) / (self.parallel - 0.7)) + 0.5 * c((width - 0.02) / (self.open_gap + 0.005 - 0.02)),
+            (c((align - 0.7) / (self.parallel - 0.7)) + c((width - 0.02) / (self.open_gap + 0.005 - 0.02))   # 1: line up
+             + c((0.04 - off_centre) / (0.04 - 1.5 * self.centred))) / 3,
             0.5 * c((self.near - dist) / 0.015) + 0.5 * c((0.057 - width) / (0.057 - self.open_gap)),  # 2: grip
             c(height / self.lift),                                                                 # 3: lift
             1 - torch.tanh(to_goal / 0.2),                                                         # 4: carry
@@ -187,7 +194,8 @@ class StagedReward(Reward):
         stage = torch.zeros_like(dist, dtype=torch.long)
         for k, cond in enumerate((near, ready, gripped, lifted, over, placed), start=1):
             stage = torch.where(cond, torch.full_like(stage, k), stage)
-        reward = stage.float() + torch.stack(progress, 1).gather(1, stage[:, None])[:, 0]
+        reward = (stage.float() + torch.stack(progress, 1).gather(1, stage[:, None])[:, 0]
+                  + self.line_up_bonus * (stage >= 2).float())
 
         metrics = {}
         for k in range(1, 7):

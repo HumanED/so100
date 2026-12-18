@@ -57,9 +57,9 @@ def test_scripted_pick_place_climbs_every_stage():
     assert sorted(first) == [1, 2, 3, 4, 5, 6]
     assert all(first[k] <= first[k + 1] for k in range(1, 6))
     assert len(plan) <= REWARDS["staged"].episode_length
-    assert rewards[-1] == pytest.approx(7.0)                      # put down, released, upright
+    assert rewards[-1] == pytest.approx(8.0)                      # put down, released, upright
     assert np.all(np.diff(rewards) > -0.3)                        # no big dips along a clean pick-and-place
-    assert rewards.min() >= 0 and rewards.max() <= 7
+    assert rewards.min() >= 0 and rewards.max() <= 8
 
 
 def test_closing_on_nothing_is_not_a_grasp():
@@ -92,7 +92,7 @@ def test_dropping_the_cube_mid_carry_loses_the_stage():
         c[5] = 0.8                                                # jaws open half way through the carry
     rewards, first = run(env, fn, plan)
     assert 4 in first and 6 not in first
-    assert rewards[-1] < 4
+    assert rewards[-1] < 5
 
 
 def test_warp_physics_pick_place():
@@ -117,7 +117,7 @@ def test_warp_physics_pick_place():
         ret = float(r[0])
     print("Warp: first reached at step:", first, "final reward", ret)
     assert sorted(first) == [1, 2, 3, 4, 5, 6]
-    assert ret == pytest.approx(7.0, abs=1e-4)
+    assert ret == pytest.approx(8.0, abs=1e-4)
 
 
 if __name__ == "__main__":
