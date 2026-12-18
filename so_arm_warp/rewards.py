@@ -124,11 +124,11 @@ class StagedReward(Reward):
       0 -> 1  reach     the cube is within 4 cm of jaw_site                  progress: closer (70%) + jaws open (30%)
       1 -> 2  line up   jaws parallel to a pair of cube faces (within ~25 deg), open wider than the cube (4.5 cm),
                         cube centred between them (1.5 cm)              progress: turn parallel + open + centre
-      2 -> 3  grip      jaws closed onto the cube: gap 3.3-4.5 cm (the 4 cm cube stops them), still parallel and
-                        centred                                                      progress: centre + close
+      2 -> 3  grip      jaws squeezing the cube: gap 3.3-4.05 cm (the 4 cm cube stops them at ~3.85 when
+                        squeezed), still parallel and centred                         progress: centre + close
       3 -> 4  lift      gripped, cube 3 cm off the floor                               progress: height
       4 -> 5  carry     gripped, lifted at some point, cube within 3 cm of the goal (x, y)   progress: closer
-      5 -> 6  put down  carried, then released (jaws open again), cube on the floor at the goal and upright
+      5 -> 6  put down  carried, then released (no longer squeezing), cube on the floor at the goal and upright
                         (a face flat on the floor)                                   progress (in 5): lower it
 
     Task: the cube starts at (0.18, -0.20), 24 cm from the base axis, because at the standard start (32 cm) the jaws
@@ -143,7 +143,11 @@ class StagedReward(Reward):
     v3 (v2 parked 3.8 cm from the cube with the jaws shut, parallel and centred, after slamming it ~6 cm aside: "near"
     was measured to the midpoint between the jaws, which swings ~2 cm out when the moving jaw opens, so opening
     dropped it out of stage 1): distances now from jaw_site on the fixed jaw, an open jaw pays during the approach,
-    and pushing the cube before the first grip is penalised (`push_penalty` per metre, capped at 1)."""
+    and pushing the cube before the first grip is penalised (`push_penalty` per metre, capped at 1).
+
+    v4 (v3 lined up and "gripped" in ~100% of episodes but never lifted: it held the jaws at 4.1-4.4 cm around the
+    4 cm cube without squeezing, inside the old 3.3-4.5 cm grip band): a grip now needs the gap at or below
+    `squeeze_gap` (4.05 cm); stage 2 covers everything wider, so closing pays all the way down to the squeeze. Release likewise means a gap above `squeeze_gap`."""
     episode_length = 200
     cube_start = (0.18, -0.20)
     goal = (-0.2, -0.25, 0.02)
@@ -154,7 +158,8 @@ class StagedReward(Reward):
     centred = 0.01         # cube centre off the jaws' midpoint along the closing direction
     parallel = 0.90        # |closing direction . a cube axis| (cos 25 deg); 1 = exactly parallel
     open_gap = 0.045       # jaws open wider than the cube
-    gripped_gap = 0.033    # the gap when closed on the cube is ~3.9 cm; with nothing between it closes to ~1.8 cm
+    gripped_gap = 0.033    # the gap squeezing the cube is ~3.85 cm; with nothing between it closes to ~1.8 cm
+    squeeze_gap = 0.0405   # at most this gap counts as gripping; 4.1-4.4 cm just straddles the cube without force
     lift = 0.03
     over_goal = 0.03
     on_floor = 0.005
@@ -179,14 +184,14 @@ class StagedReward(Reward):
 
         near = dist < self.near
         lined_up = near & (align > self.parallel) & (off_centre < 1.5 * self.centred)
-        ready = lined_up & (width > self.open_gap)
-        gripped = lined_up & (off_centre < self.centred) & (width > self.gripped_gap) & (width <= self.open_gap)
+        ready = lined_up & (width > self.squeeze_gap)
+        gripped = lined_up & (off_centre < self.centred) & (width > self.gripped_gap) & (width <= self.squeeze_gap)
         st["gripped"] = torch.maximum(st["gripped"], gripped.float())
         lifted = gripped & (height > self.lift)
         st["lifted"] = torch.maximum(st["lifted"], lifted.float())
         over = gripped & (st["lifted"] > 0) & (to_goal < self.over_goal)
         st["carried"] = torch.maximum(st["carried"], over.float())
-        placed = ((st["carried"] > 0) & ~gripped & (width > self.open_gap) & (to_goal < self.over_goal)
+        placed = ((st["carried"] > 0) & ~gripped & (width > self.squeeze_gap) & (to_goal < self.over_goal)
                   & (height < self.on_floor) & (flat > self.upright))
 
         c = lambda x: x.clamp(0, 1)
@@ -195,7 +200,7 @@ class StagedReward(Reward):
             0.7 * (1 - torch.tanh(dist / 0.2)) + 0.3 * opened,                                     # 0: reach
             (c((align - 0.7) / (self.parallel - 0.7)) + opened                                     # 1: line up
              + c((0.04 - off_centre) / (0.04 - 1.5 * self.centred))) / 3,
-            0.5 * c((self.near - dist) / 0.015) + 0.5 * c((0.057 - width) / (0.057 - self.open_gap)),  # 2: grip
+            0.5 * c((self.near - dist) / 0.015) + 0.5 * c((0.057 - width) / (0.057 - self.squeeze_gap)),  # 2: grip
             c(height / self.lift),                                                                 # 3: lift
             1 - torch.tanh(to_goal / 0.2),                                                         # 4: carry
             1 - c(height / self.lift),                                                             # 5: lower
