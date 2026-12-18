@@ -59,7 +59,7 @@ def test_scripted_pick_place_climbs_every_stage():
     assert len(plan) <= REWARDS["staged"].episode_length
     assert rewards[-1] == pytest.approx(8.0)                      # put down, released, upright
     assert np.all(np.diff(rewards) > -0.3)                        # no big dips along a clean pick-and-place
-    assert rewards.min() >= 0 and rewards.max() <= 8
+    assert rewards.min() > -0.1 and rewards.max() <= 8                 # barely nudges the cube before gripping
 
 
 def test_closing_on_nothing_is_not_a_grasp():

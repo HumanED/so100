@@ -118,9 +118,10 @@ class StagedReward(Reward):
     """Pick and place in six stages. Each step pays (the highest stage whose condition holds right now) + (progress
     towards the next stage, 0..1), plus `line_up_bonus` from stage 2 on, so the reward runs from 0 to 8 and every stage
     is worth more than any amount of progress in the one before. Stages are checked against the current state, so
-    dropping the cube drops the reward.
+    dropping the cube drops the reward. Until the first grip, pushing the cube away from its start costs up to 1.
+    Distances to the gripper are measured from jaw_site, on the fixed jaw, so opening the jaws doesn't move it.
 
-      0 -> 1  reach     the cube is within 4 cm of the point between the jaws         progress: closer
+      0 -> 1  reach     the cube is within 4 cm of jaw_site                  progress: closer (70%) + jaws open (30%)
       1 -> 2  line up   jaws parallel to a pair of cube faces (within ~25 deg), open wider than the cube (4.5 cm),
                         cube centred between them (1.5 cm)              progress: turn parallel + open + centre
       2 -> 3  grip      jaws closed onto the cube: gap 3.3-4.5 cm (the 4 cm cube stops them), still parallel and
@@ -137,14 +138,19 @@ class StagedReward(Reward):
 
     v2 (after the first 40-min run stalled at line-up, ~5% of episodes, while 94% of lined-up episodes went on to grip):
     centring is now part of stage 1's progress (before, a policy could max stage 1 hovering off-centre), the line-up
-    pays an extra +1 (it was only ~+0.3 over a maxed stage 1), and "parallel" is 25 deg instead of 18."""
+    pays an extra +1 (it was only ~+0.3 over a maxed stage 1), and "parallel" is 25 deg instead of 18.
+
+    v3 (v2 parked 3.8 cm from the cube with the jaws shut, parallel and centred, after slamming it ~6 cm aside: "near"
+    was measured to the midpoint between the jaws, which swings ~2 cm out when the moving jaw opens, so opening
+    dropped it out of stage 1): distances now from jaw_site on the fixed jaw, an open jaw pays during the approach,
+    and pushing the cube before the first grip is penalised (`push_penalty` per metre, capped at 1)."""
     episode_length = 200
     cube_start = (0.18, -0.20)
     goal = (-0.2, -0.25, 0.02)
-    state_init = {"lifted": 0.0, "carried": 0.0, **{f"seen{k}": 0.0 for k in range(1, 7)}}
+    state_init = {"gripped": 0.0, "lifted": 0.0, "carried": 0.0, **{f"seen{k}": 0.0 for k in range(1, 7)}}
 
     rest_z = 0.02          # cube centre height resting on the floor (half its 4 cm width)
-    near = 0.04            # cube centre to the jaws' midpoint
+    near = 0.04            # cube centre to jaw_site (~2.5 cm when gripped)
     centred = 0.01         # cube centre off the jaws' midpoint along the closing direction
     parallel = 0.90        # |closing direction . a cube axis| (cos 25 deg); 1 = exactly parallel
     open_gap = 0.045       # jaws open wider than the cube
@@ -154,6 +160,7 @@ class StagedReward(Reward):
     on_floor = 0.005
     upright = 0.97
     line_up_bonus = 1.0    # extra for stage 2 and above, so lining up clearly beats hovering beside the cube
+    push_penalty = 5.0     # per metre the cube is pushed (x, y) from its start before the first grip; 6 cm -> -0.3
 
     def __call__(self):
         e, st = self.env, self.state
@@ -162,7 +169,7 @@ class StagedReward(Reward):
         width = torch.linalg.norm(gap, dim=-1)
         closing = gap / width.clamp(min=1e-6)[:, None]
         rel = cube - 0.5 * (top + bottom)
-        dist = torch.linalg.norm(rel, dim=-1)
+        dist = torch.linalg.norm(cube - e.jaw_pos, dim=-1)   # jaw_site: fixed jaw, doesn't move as the jaws open
         off_centre = (rel * closing).sum(-1).abs()
         axes = quat_to_axes(e.cube_quat)
         align = (axes * closing[:, :, None]).sum(1).abs().amax(-1)
@@ -174,6 +181,7 @@ class StagedReward(Reward):
         lined_up = near & (align > self.parallel) & (off_centre < 1.5 * self.centred)
         ready = lined_up & (width > self.open_gap)
         gripped = lined_up & (off_centre < self.centred) & (width > self.gripped_gap) & (width <= self.open_gap)
+        st["gripped"] = torch.maximum(st["gripped"], gripped.float())
         lifted = gripped & (height > self.lift)
         st["lifted"] = torch.maximum(st["lifted"], lifted.float())
         over = gripped & (st["lifted"] > 0) & (to_goal < self.over_goal)
@@ -182,9 +190,10 @@ class StagedReward(Reward):
                   & (height < self.on_floor) & (flat > self.upright))
 
         c = lambda x: x.clamp(0, 1)
+        opened = c((width - 0.02) / (self.open_gap + 0.005 - 0.02))
         progress = [
-            1 - torch.tanh(dist / 0.2),                                                            # 0: reach
-            (c((align - 0.7) / (self.parallel - 0.7)) + c((width - 0.02) / (self.open_gap + 0.005 - 0.02))   # 1: line up
+            0.7 * (1 - torch.tanh(dist / 0.2)) + 0.3 * opened,                                     # 0: reach
+            (c((align - 0.7) / (self.parallel - 0.7)) + opened                                     # 1: line up
              + c((0.04 - off_centre) / (0.04 - 1.5 * self.centred))) / 3,
             0.5 * c((self.near - dist) / 0.015) + 0.5 * c((0.057 - width) / (0.057 - self.open_gap)),  # 2: grip
             c(height / self.lift),                                                                 # 3: lift
@@ -196,6 +205,8 @@ class StagedReward(Reward):
             stage = torch.where(cond, torch.full_like(stage, k), stage)
         reward = (stage.float() + torch.stack(progress, 1).gather(1, stage[:, None])[:, 0]
                   + self.line_up_bonus * (stage >= 2).float())
+        pushed = torch.linalg.norm(cube[:, :2] - torch.tensor(self.cube_start, device=cube.device, dtype=cube.dtype), dim=-1)
+        reward = reward - (st["gripped"] == 0) * (self.push_penalty * pushed).clamp(max=1.0)
 
         metrics = {}
         for k in range(1, 7):
