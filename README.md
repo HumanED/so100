@@ -44,7 +44,7 @@ about the reward rather than speed. Every measurement, including what failed (MJ
   with `SoFetchWarpVecEnv` (`so_arm_warp/sb3_vec_env.py`) in place of the CPU envs.
 - **Reward experiments:** add a class to [`so_arm_warp/rewards.py`](so_arm_warp/rewards.py) and pass `--reward <name>`.
   `default` is exactly `SoFetchEnv`'s current reward (checked by `tests/test_warp_reward.py`); `legacy` is the pre-PPO7 one.
-  `staged` is a six-stage pick and place: reach, line the jaws up with the cube's faces and open, grip, lift, carry,
+  `staged` is a seven-stage pick and place: reach, line the jaws up with the cube's faces and open, grip, get it off the floor, lift, carry,
   put it down upright on the floor at the goal. It changes the task: the cube starts 24 cm from the base instead of
   32 cm (out of reach for a parallel grip), the goal is on the floor, and episodes are 200 steps. A scripted
   pick-and-place reaches every stage (`tests/test_staged_reward.py`), and `eval_sb3.py` scores staged runs on the

@@ -35,6 +35,7 @@ class ScoredBy(gymnasium.Wrapper):
         self.view = SoFetchEnvView(env.unwrapped)
         self.fn = REWARDS[reward](self.view)
         self.max_stage = 0
+        self.n_stages = getattr(self.fn, "N_STAGES", 6)
 
     def reset(self, **kw):
         self.fn.reset(torch.ones(1, dtype=torch.bool))
@@ -45,8 +46,8 @@ class ScoredBy(gymnasium.Wrapper):
         obs, _, term, trunc, info = self.env.step(action)
         r, m = self.fn()
         info = dict(info, rew_grasp=float(m.get("grasp", torch.zeros(1))[0]), rew_success=float(m.get("success", torch.zeros(1))[0]))
-        self.max_stage = max([self.max_stage] + [k for k in range(1, 7) if float(m.get(f"stage{k}", torch.zeros(1))[0])])
-        info["max_stage"] = self.max_stage
+        self.max_stage = max([self.max_stage] + [k for k in range(1, 11) if float(m.get(f"stage{k}", torch.zeros(1))[0])])
+        info["max_stage"], info["n_stages"] = self.max_stage, self.n_stages
         return obs, float(r[0]), term, trunc, info
 
 
@@ -87,7 +88,7 @@ def evaluate(model_path, stats=None, episodes=20, deterministic=True, video=None
             if renderer is not None:
                 renderer.update_scene(env.data, camera=cam)
                 frames.append(renderer.render())
-            top = info[0].get("max_stage")
+            top, n_stages = info[0].get("max_stage"), info[0].get("n_stages", 6)
             if done[0]:
                 break
         grasps += g; succ += s; rets.append(ret)
@@ -97,14 +98,14 @@ def evaluate(model_path, stats=None, episodes=20, deterministic=True, video=None
           f"({'deterministic' if deterministic else 'sampled'}): "
           f"grasp {grasps}/{episodes}, success {succ}/{episodes}, mean return {np.mean(rets):+.2f}")
     if stages:
-        print("   episodes reaching stage " + ", ".join(f"{k}: {sum(x >= k for x in stages)}" for k in range(1, 7)))
+        print("   episodes reaching stage " + ", ".join(f"{k}: {sum(x >= k for x in stages)}" for k in range(1, n_stages + 1)))
     if renderer is not None and frames:
         import imageio
         imageio.mimsave(video, frames, fps=25)   # 20 substeps x 2 ms = 40 ms per step
         print("Wrote", video)
     out = dict(grasp_rate=grasps / episodes, success_rate=succ / episodes, mean_return=float(np.mean(rets)))
     if stages:
-        out["stage_rates"] = [sum(x >= k for x in stages) / episodes for k in range(1, 7)]
+        out["stage_rates"] = [sum(x >= k for x in stages) / episodes for k in range(1, n_stages + 1)]
     return out
 
 

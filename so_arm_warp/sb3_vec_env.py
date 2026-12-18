@@ -87,13 +87,14 @@ class SoFetchWarpVecEnv(VecEnv):
                 zero = torch.zeros(len(idx), device=e.device)
                 succ = (info["episode"].get("success", zero) > 0).cpu().numpy()
                 grasp = (info["episode"].get("grasp", zero) > 0).cpu().numpy()
-                stages = [k for k in range(1, 7) if f"stage{k}" in info["episode"]]
+                stages = [k for k in range(1, 11) if f"stage{k}" in info["episode"]]
                 top = sum((info["episode"][f"stage{k}"] > 0).long() for k in stages).cpu().numpy() if stages else None
                 for j, i in enumerate(idx):
                     infos[i] = {"terminal_observation": term[j], "TimeLimit.truncated": bool(trunc[j]),
                                 "is_success": int(succ[j]), "grasped": int(grasp[j])}
                     if top is not None:
                         infos[i]["max_stage"] = int(top[j])   # staged rewards: highest stage reached
+                        infos[i]["n_stages"] = len(stages)
         done_np = np.concatenate(done_l)
         self._update_info0(done_np[0])
         return np.concatenate(obs_l), np.concatenate(rew_l), done_np, infos

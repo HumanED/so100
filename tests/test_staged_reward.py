@@ -1,4 +1,4 @@
-"""The "staged" reward (so_arm_warp/rewards.py): a scripted pick-and-place climbs stages 1-6 in order, in SoFetchEnv
+"""The "staged" reward (so_arm_warp/rewards.py): a scripted pick-and-place climbs stages 1-7 in order, in SoFetchEnv
 and in the Warp training physics; shortcuts (closing on nothing, pushing the cube to the goal, dropping it) don't pay.
 
     python tests/test_staged_reward.py        (or: pytest tests/)
@@ -37,7 +37,7 @@ def run(env, fn, plan, edit=None):
         mujoco.mj_step(env.model, env.data, nstep=env.N_SUBSTEPS)
         r, m = fn()
         rewards.append(float(r[0]))
-        first.update({k: t for k in range(1, 7) if m[f"stage{k}"][0] > 0})
+        first.update({k: t for k in range(1, 8) if m[f"stage{k}"][0] > 0})
     return np.array(rewards), first
 
 
@@ -54,12 +54,12 @@ def test_scripted_pick_place_climbs_every_stage():
     plan, _ = pick_place_plan(env)
     rewards, first = run(env, fn, plan)
     print("first reached at step:", first, "final reward", rewards[-1])
-    assert sorted(first) == [1, 2, 3, 4, 5, 6]
-    assert all(first[k] <= first[k + 1] for k in range(1, 6))
+    assert sorted(first) == [1, 2, 3, 4, 5, 6, 7]
+    assert all(first[k] <= first[k + 1] for k in range(1, 7))
     assert len(plan) <= REWARDS["staged"].episode_length
-    assert rewards[-1] == pytest.approx(8.0)                      # put down, released, upright
+    assert rewards[-1] == pytest.approx(18.0)                      # put down, released, upright
     assert np.all(np.diff(rewards) > -0.3)                        # no big dips along a clean pick-and-place
-    assert rewards.min() > -0.1 and rewards.max() <= 8                 # barely nudges the cube before gripping
+    assert rewards.min() > -0.1 and rewards.max() <= 18                # barely nudges the cube before gripping
 
 
 def test_closing_on_nothing_is_not_a_grasp():
@@ -70,7 +70,7 @@ def test_closing_on_nothing_is_not_a_grasp():
         if t == 0:
             e.data.qpos[obj:obj + 2] = [0.0, -0.35]
     _, first = run(env, fn, plan, away)
-    assert 3 not in first and 6 not in first
+    assert 3 not in first and 7 not in first
 
 
 def test_pushing_the_cube_onto_the_goal_is_not_success():
@@ -81,7 +81,7 @@ def test_pushing_the_cube_onto_the_goal_is_not_success():
     hold = [np.r_[env.data.qpos[[env.model.joint(n).qposadr[0] for n in
                                  ("robot_Rotation", "robot_Pitch", "robot_Elbow", "robot_Wrist_Pitch", "robot_Wrist_Roll")]], 0.8]] * 30
     _, first = run(env, fn, hold)
-    assert 6 not in first
+    assert 7 not in first
 
 
 def test_dropping_the_cube_mid_carry_loses_the_stage():
@@ -91,7 +91,7 @@ def test_dropping_the_cube_mid_carry_loses_the_stage():
     for c in plan[70:]:
         c[5] = 0.8                                                # jaws open half way through the carry
     rewards, first = run(env, fn, plan)
-    assert 4 in first and 6 not in first
+    assert 5 in first and 7 not in first
     assert rewards[-1] < 5
 
 
@@ -113,11 +113,11 @@ def test_warp_physics_pick_place():
         _, r, done, _ = env.step(a.repeat(2, 1))
         assert not done.any()
         m = env.last_metrics
-        first.update({k: t for k in range(1, 7) if m[f"stage{k}"][0] > 0})
+        first.update({k: t for k in range(1, 8) if m[f"stage{k}"][0] > 0})
         ret = float(r[0])
     print("Warp: first reached at step:", first, "final reward", ret)
-    assert sorted(first) == [1, 2, 3, 4, 5, 6]
-    assert ret == pytest.approx(8.0, abs=1e-4)
+    assert sorted(first) == [1, 2, 3, 4, 5, 6, 7]
+    assert ret == pytest.approx(18.0, abs=1e-4)
 
 
 if __name__ == "__main__":

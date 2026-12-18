@@ -18,7 +18,7 @@ __call__. Everything is a torch tensor with one entry per env, on the GPU. Usefu
 
 Per-episode state (e.g. "bonus already paid") goes in `state_init`; it's reset automatically when an episode ends.
 `metrics` returned by __call__ are summed per episode and logged; "grasp" and "success" become grasp/success rates,
-and "stage1".."stage6" (if returned, 1 on the step a stage is first reached) become per-stage rates.
+and "stage1", "stage2", ... (if returned, 1 on the step a stage is first reached) become per-stage rates.
 
 A reward can also change the task by setting `episode_length`, `cube_start` and `goal` (see Reward). The Warp env,
 the SB3 adapter and eval_sb3.py all apply them, so a policy is trained and evaluated on the same task.
@@ -116,54 +116,46 @@ def quat_to_axes(q: torch.Tensor) -> torch.Tensor:
 
 @register("staged")
 class StagedReward(Reward):
-    """Pick and place in six stages. Each step pays (the highest stage whose condition holds right now) + (progress
-    towards the next stage, 0..1), plus `line_up_bonus` from stage 2 on, so the reward runs from 0 to 8 and every stage
-    is worth more than any amount of progress in the one before. Stages are checked against the current state, so
-    dropping the cube drops the reward. Until the first grip, pushing the cube away from its start costs up to 1.
+    """Pick and place in seven stages. Each step pays the value of the highest stage whose condition holds right now
+    (STAGE_VALUES: 0, 1, 3, 4, 6, 9, 13, 18) + progress towards the next stage (0..1). The gaps grow towards the end,
+    so each later stage pays clearly more than staying put in the one before (holding the cube on the floor pays ~4-5,
+    getting it 5 mm up 6). Stages are checked against the current state, so dropping the cube drops the reward.
+    Until the first grip, pushing the cube away from its start costs up to 1. While holding the cube (stages 3-6),
+    pressing an arm joint against something (command more than 0.15 rad past its actual angle) costs up to 1.
     Distances to the gripper are measured from jaw_site, on the fixed jaw, so opening the jaws doesn't move it.
-    While gripping, pressing an arm joint against something (command more than 0.15 rad past its actual angle) costs
-    up to 1.
 
-      0 -> 1  reach     the cube is within 4 cm of jaw_site                  progress: closer (70%) + jaws open (30%)
-      1 -> 2  line up   jaws parallel to a pair of cube faces (within ~25 deg), open wider than the cube (4.5 cm),
-                        cube centred between them (1.5 cm)              progress: turn parallel + open + centre
-      2 -> 3  grip      jaws squeezing the cube: gap 3.3-4.05 cm (the 4 cm cube stops them at ~3.85 when
-                        squeezed), still parallel and centred                         progress: centre + close
-      3 -> 4  lift      gripped, cube 3 cm off the floor                               progress: height
-      4 -> 5  carry     gripped, lifted at some point, cube within 3 cm of the goal (x, y)   progress: closer
-      5 -> 6  put down  carried, then released (no longer squeezing), cube on the floor at the goal and upright
-                        (a face flat on the floor)                                   progress (in 5): lower it
+      0 -> 1  reach        the cube is within 4 cm of jaw_site               progress: closer (70%) + jaws open (30%)
+      1 -> 2  line up      jaws parallel to a pair of cube faces (within ~25 deg), open wider than the cube, cube
+                           centred between them (1.5 cm)                     progress: turn parallel + open + centre
+      2 -> 3  grip         jaws squeezing the cube: gap 3.3-4.05 cm (the 4 cm cube stops them at ~3.85 when
+                           squeezed), still parallel and centred             progress: centre + close
+      3 -> 4  off floor    gripped, cube 5 mm up                             progress: height (per 5 mm)
+      4 -> 5  lift         gripped, cube 3 cm up                             progress: height (per 3 cm)
+      5 -> 6  carry        gripped, lifted at some point, cube within 3 cm of the goal (x, y)   progress: closer
+      6 -> 7  put down     carried, then released (no longer squeezing), cube on the floor at the goal and upright
+                           (a face flat on the floor)                        progress (in 6): lower it
 
     Task: the cube starts at (0.18, -0.20), 24 cm from the base axis, because at the standard start (32 cm) the jaws
     can't reach around it parallel to its faces. The goal is on the floor at (-0.2, -0.25), since the cube is put
     down. Episodes are 200 steps (8 s); a scripted pick-and-place takes ~115. tests/test_staged_reward.py runs that
-    script and checks the stages are reached in order.
+    script and checks the stages are reached in order. Train with a small entropy bonus (train_sb3 --ent-coef 0.005).
 
-    v2 (after the first 40-min run stalled at line-up, ~5% of episodes, while 94% of lined-up episodes went on to grip):
-    centring is now part of stage 1's progress (before, a policy could max stage 1 hovering off-centre), the line-up
-    pays an extra +1 (it was only ~+0.3 over a maxed stage 1), and "parallel" is 25 deg instead of 18.
-
-    v3 (v2 parked 3.8 cm from the cube with the jaws shut, parallel and centred, after slamming it ~6 cm aside: "near"
-    was measured to the midpoint between the jaws, which swings ~2 cm out when the moving jaw opens, so opening
-    dropped it out of stage 1): distances now from jaw_site on the fixed jaw, an open jaw pays during the approach,
-    and pushing the cube before the first grip is penalised (`push_penalty` per metre, capped at 1).
-
-    v4 (v3 lined up and "gripped" in ~100% of episodes but never lifted: it held the jaws at 4.1-4.4 cm around the
-    4 cm cube without squeezing, inside the old 3.3-4.5 cm grip band): a grip now needs the gap at or below
-    `squeeze_gap` (4.05 cm); stage 2 covers everything wider, so closing pays all the way down to the squeeze. Release likewise means a gap above `squeeze_gap`.
-
-    v5 (v4 squeezed the cube in ~100% of episodes and a scripted lift from its grip works, but it held the shoulder
-    command 1.5 rad below where the joint was, pressing the arm into the floor, so a few bins of exploration couldn't
-    move anything; it never lifted): `press_penalty` per radian of arm servo error beyond `press_free`, capped at 1.
-    Train with a small entropy bonus too (train_sb3 --ent-coef 0.005).
-
-    v6 (v5 never reached the cube in 30 min: with absolute position control a fast swing leaves the joints lagging
-    their targets, so the penalty also charged ordinary moves and any contact near the cube): the pressing penalty
-    applies only while gripping (stages 3-5), where pressing is what blocks the lift."""
+    History (40-min focus runs on 2x T4; details in the PR):
+      v1  stalled at line-up (~5%): stage 1 could be maxed hovering off-centre  -> centring in stage-1 progress, +1 for
+          lining up, 25 deg parallel (v2)
+      v2  parked with the jaws shut 3.8 cm away: "near" used the jaw midpoint, which swings out as the jaw opens
+          -> distances from jaw_site, open jaws pay on approach, push penalty (v3)
+      v3  "gripped" ~100% by straddling the cube at 4.1-4.4 cm without squeezing -> grip needs <= 4.05 cm (v4)
+      v4  squeezed ~100% but pressed the shoulder 1.5 rad into the floor, so small moves did nothing -> pressing
+          penalty (v5), which also charged ordinary fast moves and stopped it reaching; only while holding (v6)
+      v7  holding on the floor still paid ~4/step against ~5 for a 3 cm lift: new "off floor" stage at 5 mm and
+          growing stage values"""
     episode_length = 200
     cube_start = (0.18, -0.20)
     goal = (-0.2, -0.25, 0.02)
-    state_init = {"gripped": 0.0, "lifted": 0.0, "carried": 0.0, **{f"seen{k}": 0.0 for k in range(1, 7)}}
+    N_STAGES = 7
+    STAGE_VALUES = (0.0, 1.0, 3.0, 4.0, 6.0, 9.0, 13.0, 18.0)
+    state_init = {"gripped": 0.0, "lifted": 0.0, "carried": 0.0, **{f"seen{k}": 0.0 for k in range(1, 8)}}
 
     rest_z = 0.02          # cube centre height resting on the floor (half its 4 cm width)
     near = 0.04            # cube centre to jaw_site (~2.5 cm when gripped)
@@ -172,11 +164,11 @@ class StagedReward(Reward):
     open_gap = 0.045       # jaws open wider than the cube
     gripped_gap = 0.033    # the gap squeezing the cube is ~3.85 cm; with nothing between it closes to ~1.8 cm
     squeeze_gap = 0.0405   # at most this gap counts as gripping; 4.1-4.4 cm just straddles the cube without force
+    off_floor = 0.005      # first lift milestone: a gripped cube resting on the floor sits within ~1 mm of rest_z
     lift = 0.03
     over_goal = 0.03
     on_floor = 0.005
     upright = 0.97
-    line_up_bonus = 1.0    # extra for stage 2 and above, so lining up clearly beats hovering beside the cube
     push_penalty = 5.0     # per metre the cube is pushed (x, y) from its start before the first grip; 6 cm -> -0.3
     press_free = 0.15      # rad of arm servo error allowed per joint (the scripted pick-and-place stays under ~0.3)
     press_penalty = 0.3    # per rad beyond that, summed over the arm joints, capped at 1; v4's pressing -> ~0.57
@@ -201,6 +193,7 @@ class StagedReward(Reward):
         ready = lined_up & (width > self.squeeze_gap)
         gripped = lined_up & (off_centre < self.centred) & (width > self.gripped_gap) & (width <= self.squeeze_gap)
         st["gripped"] = torch.maximum(st["gripped"], gripped.float())
+        up = gripped & (height > self.off_floor)
         lifted = gripped & (height > self.lift)
         st["lifted"] = torch.maximum(st["lifted"], lifted.float())
         over = gripped & (st["lifted"] > 0) & (to_goal < self.over_goal)
@@ -215,27 +208,28 @@ class StagedReward(Reward):
             (c((align - 0.7) / (self.parallel - 0.7)) + opened                                     # 1: line up
              + c((0.04 - off_centre) / (0.04 - 1.5 * self.centred))) / 3,
             0.5 * c((self.near - dist) / 0.015) + 0.5 * c((0.057 - width) / (0.057 - self.squeeze_gap)),  # 2: grip
-            c(height / self.lift),                                                                 # 3: lift
-            1 - torch.tanh(to_goal / 0.2),                                                         # 4: carry
-            1 - c(height / self.lift),                                                             # 5: lower
-            torch.ones_like(dist)]                                                                 # 6: done
+            c(height / self.off_floor),                                                            # 3: off floor
+            c(height / self.lift),                                                                 # 4: lift
+            1 - torch.tanh(to_goal / 0.2),                                                         # 5: carry
+            1 - c(height / self.lift),                                                             # 6: lower
+            torch.zeros_like(dist)]                                                                # 7: done
         stage = torch.zeros_like(dist, dtype=torch.long)
-        for k, cond in enumerate((near, ready, gripped, lifted, over, placed), start=1):
+        for k, cond in enumerate((near, ready, gripped, up, lifted, over, placed), start=1):
             stage = torch.where(cond, torch.full_like(stage, k), stage)
-        reward = (stage.float() + torch.stack(progress, 1).gather(1, stage[:, None])[:, 0]
-                  + self.line_up_bonus * (stage >= 2).float())
+        values = torch.tensor(self.STAGE_VALUES, device=cube.device, dtype=cube.dtype)
+        reward = values[stage] + torch.stack(progress, 1).gather(1, stage[:, None])[:, 0]
         pushed = torch.linalg.norm(cube[:, :2] - torch.tensor(self.cube_start, device=cube.device, dtype=cube.dtype), dim=-1)
         reward = reward - (st["gripped"] == 0) * (self.push_penalty * pushed).clamp(max=1.0)
         pressing = (e.arm_servo_error.abs() - self.press_free).clamp(min=0).sum(-1)
-        holding = (stage >= 3) & (stage <= 5)
+        holding = (stage >= 3) & (stage <= 6)
         reward = reward - holding * (self.press_penalty * pressing).clamp(max=1.0)
 
         metrics = {}
-        for k in range(1, 7):
+        for k in range(1, self.N_STAGES + 1):
             first = (stage >= k) & (st[f"seen{k}"] == 0)
             st[f"seen{k}"] = torch.maximum(st[f"seen{k}"], first.float())
             metrics[f"stage{k}"] = first.float()
-        metrics["grasp"], metrics["success"] = metrics["stage3"], metrics["stage6"]
+        metrics["grasp"], metrics["success"] = metrics["stage3"], metrics[f"stage{self.N_STAGES}"]
         metrics["rew_jaw_center_to_object"], metrics["rew_object_to_target"] = -dist, -torch.linalg.norm(cube - e.goal, dim=-1)
         return reward, metrics
 
