@@ -85,6 +85,8 @@ for i, ex in enumerate(runs):
     cmd = [sys.executable, "-m", "so_arm_warp.train_sb3", "--run-name", ex["run_name"], "--reward", ex["reward"],
            "--physics", ex.get("case", "original_20it"), "--num-envs", str(NUM_ENVS), "--hours", str(HOURS),
            "--out-dir", OUT] + (["--gpus", str(n_gpu)] if focus else [])
+    if ex.get("ent_coef"):                                   # optional: PPO entropy bonus for this experiment
+        cmd += ["--ent-coef", str(ex["ent_coef"])]
     ck = RESUME.get(ex["run_name"])
     if ck and os.path.exists(ck):
         cmd += ["--resume", ck]

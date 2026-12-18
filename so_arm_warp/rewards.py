@@ -14,6 +14,7 @@ __call__. Everything is a torch tensor with one entry per env, on the GPU. Usefu
     env.qpos/qvel     raw MuJoCo state views (N, nq) / (N, nv)
 
     env.cube_quat     cube orientation (N, 4), w x y z
+    env.arm_servo_error   arm joints' position command minus actual angle (N, 5), rad
 
 Per-episode state (e.g. "bonus already paid") goes in `state_init`; it's reset automatically when an episode ends.
 `metrics` returned by __call__ are summed per episode and logged; "grasp" and "success" become grasp/success rates,
@@ -120,6 +121,7 @@ class StagedReward(Reward):
     is worth more than any amount of progress in the one before. Stages are checked against the current state, so
     dropping the cube drops the reward. Until the first grip, pushing the cube away from its start costs up to 1.
     Distances to the gripper are measured from jaw_site, on the fixed jaw, so opening the jaws doesn't move it.
+    Pressing an arm joint against something (command more than 0.15 rad past its actual angle) costs up to 1.
 
       0 -> 1  reach     the cube is within 4 cm of jaw_site                  progress: closer (70%) + jaws open (30%)
       1 -> 2  line up   jaws parallel to a pair of cube faces (within ~25 deg), open wider than the cube (4.5 cm),
@@ -147,7 +149,12 @@ class StagedReward(Reward):
 
     v4 (v3 lined up and "gripped" in ~100% of episodes but never lifted: it held the jaws at 4.1-4.4 cm around the
     4 cm cube without squeezing, inside the old 3.3-4.5 cm grip band): a grip now needs the gap at or below
-    `squeeze_gap` (4.05 cm); stage 2 covers everything wider, so closing pays all the way down to the squeeze. Release likewise means a gap above `squeeze_gap`."""
+    `squeeze_gap` (4.05 cm); stage 2 covers everything wider, so closing pays all the way down to the squeeze. Release likewise means a gap above `squeeze_gap`.
+
+    v5 (v4 squeezed the cube in ~100% of episodes and a scripted lift from its grip works, but it held the shoulder
+    command 1.5 rad below where the joint was, pressing the arm into the floor, so a few bins of exploration couldn't
+    move anything; it never lifted): `press_penalty` per radian of arm servo error beyond `press_free`, capped at 1.
+    Train with a small entropy bonus too (train_sb3 --ent-coef 0.005)."""
     episode_length = 200
     cube_start = (0.18, -0.20)
     goal = (-0.2, -0.25, 0.02)
@@ -166,6 +173,8 @@ class StagedReward(Reward):
     upright = 0.97
     line_up_bonus = 1.0    # extra for stage 2 and above, so lining up clearly beats hovering beside the cube
     push_penalty = 5.0     # per metre the cube is pushed (x, y) from its start before the first grip; 6 cm -> -0.3
+    press_free = 0.15      # rad of arm servo error allowed per joint (the scripted pick-and-place stays under ~0.3)
+    press_penalty = 0.3    # per rad beyond that, summed over the arm joints, capped at 1; v4's pressing -> ~0.57
 
     def __call__(self):
         e, st = self.env, self.state
@@ -212,6 +221,8 @@ class StagedReward(Reward):
                   + self.line_up_bonus * (stage >= 2).float())
         pushed = torch.linalg.norm(cube[:, :2] - torch.tensor(self.cube_start, device=cube.device, dtype=cube.dtype), dim=-1)
         reward = reward - (st["gripped"] == 0) * (self.push_penalty * pushed).clamp(max=1.0)
+        pressing = (e.arm_servo_error.abs() - self.press_free).clamp(min=0).sum(-1)
+        reward = reward - (self.press_penalty * pressing).clamp(max=1.0)
 
         metrics = {}
         for k in range(1, 7):
@@ -234,6 +245,8 @@ class SoFetchEnvView:
         self._obj = slice(adr, adr + 7)
         self._sites = {n: m.site(n).id for n in ("jaw_site", "jaw_top_site", "jaw_bottom_site")}
         self._pads = [m.geom(f"{s}_jaw_pad_{i}").id for s in ("fixed", "moving") for i in (3, 4)]
+        acts = [i for i in range(m.nu) if m.joint(int(m.actuator_trnid[i, 0])).name != "robot_Jaw"]
+        self._arm_acts, self._arm_act_q = acts, [m.jnt_qposadr[m.actuator_trnid[i, 0]] for i in acts]
 
     def _t(self, x):
         return torch.tensor(x[None], dtype=torch.float64)
@@ -244,6 +257,7 @@ class SoFetchEnvView:
     jaw_top = property(lambda s: s._t(s.e.data.site_xpos[s._sites["jaw_top_site"]]))
     jaw_bottom = property(lambda s: s._t(s.e.data.site_xpos[s._sites["jaw_bottom_site"]]))
     goal = property(lambda s: s._t(s.e.goal))
+    arm_servo_error = property(lambda s: s._t(s.e.data.ctrl[s._arm_acts] - s.e.data.qpos[s._arm_act_q]))
 
     @property
     def pad_mid(self):

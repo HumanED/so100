@@ -35,12 +35,12 @@ from .sb3_vec_env import SoFetchWarpVecEnv
 
 def train(run_name, out_dir="warp_sb3_out", physics="original_20it", reward="default", num_envs=8192, n_steps=16,
           batch_size=8192, n_epochs=10, hours=None, total_steps=10**12, save_every_steps=25_000_000, resume=None,
-          device=None, seed=1, gpus=1):
+          device=None, seed=1, gpus=1, ent_coef=0.0):
     models, stats, logs = (os.path.join(out_dir, d) for d in ("models", "vec_norm_stats", "logs"))
     for d in (models, stats, logs):
         os.makedirs(os.path.join(d, run_name), exist_ok=True)
     cfg = dict(run_name=run_name, physics=physics, reward=reward, num_envs=num_envs, n_steps=n_steps,
-               batch_size=batch_size, n_epochs=n_epochs, resume=resume, seed=seed, gpus=gpus)
+               batch_size=batch_size, n_epochs=n_epochs, resume=resume, seed=seed, gpus=gpus, ent_coef=ent_coef)
     json.dump(cfg, open(os.path.join(logs, run_name, "config.json"), "w"), indent=1)
 
     devices = [f"cuda:{i}" for i in range(gpus)] if gpus > 1 else None   # num_envs is split evenly across them
@@ -51,11 +51,12 @@ def train(run_name, out_dir="warp_sb3_out", physics="original_20it", reward="def
         venv = VecNormalize.load(resume.replace("/models/", "/vec_norm_stats/").replace(".zip", ".pkl"), venv)
         venv.training, venv.norm_reward = True, True
         model = PPO.load(resume, venv, device=dev, seed=seed, tensorboard_log=logs,
-                         custom_objects={"n_steps": n_steps, "batch_size": batch_size, "n_epochs": n_epochs})
+                         custom_objects={"n_steps": n_steps, "batch_size": batch_size, "n_epochs": n_epochs,
+                                         "ent_coef": ent_coef})
         print(f"Resumed from {resume} at step {model.num_timesteps:,}")
     else:
         venv = VecNormalize(venv, norm_obs=True, norm_reward=True, clip_obs=10.0)
-        model = PPO("MlpPolicy", venv, n_steps=n_steps, batch_size=batch_size, n_epochs=n_epochs, device=dev,
+        model = PPO("MlpPolicy", venv, n_steps=n_steps, batch_size=batch_size, n_epochs=n_epochs, ent_coef=ent_coef, device=dev,
                     seed=seed, tensorboard_log=logs, verbose=0)
     print(f"Training '{run_name}': physics={physics} reward={reward} envs={num_envs} on {dev}"
           + (f" (physics split over {gpus} GPUs)" if gpus > 1 else ""), flush=True)
@@ -96,9 +97,10 @@ def main():
     p.add_argument("--device", default=None)
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--gpus", type=int, default=1, help="split this run's envs over this many GPUs (cuda:0..N-1)")
+    p.add_argument("--ent-coef", type=float, default=0.0, help="PPO entropy bonus (SB3 default 0); keeps it exploring")
     a = p.parse_args()
     train(a.run_name, a.out_dir, a.physics, a.reward, a.num_envs, a.n_steps, a.batch_size, a.n_epochs, a.hours,
-          a.total_steps, a.save_every_steps, a.resume, a.device, a.seed, a.gpus)
+          a.total_steps, a.save_every_steps, a.resume, a.device, a.seed, a.gpus, a.ent_coef)
 
 
 if __name__ == "__main__":

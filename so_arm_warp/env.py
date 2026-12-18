@@ -45,6 +45,9 @@ class FetchWarpEnv:
         self._i_rq, self._i_rv, self._i_obj, self._jaw = t(idx.robot_qpos), t(idx.robot_qvel), t(idx.object_qpos), idx.jaw_site
         self._jaw_top, self._jaw_bottom = m.site("jaw_top_site").id, m.site("jaw_bottom_site").id
         self._pads = t([m.geom(f"{s}_jaw_pad_{i}").id for s in ("fixed", "moving") for i in (3, 4)])
+        arm_acts = [i for i in range(m.nu) if m.joint(int(m.actuator_trnid[i, 0])).name != "robot_Jaw"]
+        self._arm_acts = t(arm_acts)                   # actuators of the 5 arm joints (not the jaw)
+        self._arm_act_q = t([m.jnt_qposadr[m.actuator_trnid[i, 0]] for i in arm_acts])
         lo, hi = t(m.actuator_ctrlrange[:, 0], torch.float32), t(m.actuator_ctrlrange[:, 1], torch.float32)
         self._lo, self._hi, self._center, self._half = lo, hi, (lo + hi) / 2, (hi - lo) / 2
         self._q0, self._v0, self._c0 = (t(x, torch.float32) for x in (self.batch.q0, self.batch.v0, self.batch.c0))
@@ -75,6 +78,11 @@ class FetchWarpEnv:
     @property
     def cube_quat(self):
         return self.qpos[:, self._i_obj[3:7]]
+
+    @property
+    def arm_servo_error(self):
+        """(N, 5) position command minus actual angle for the arm joints: large when a joint is pushed against something."""
+        return self.ctrl[:, self._arm_acts] - self.qpos[:, self._arm_act_q]
 
     @property
     def jaw_pos(self):

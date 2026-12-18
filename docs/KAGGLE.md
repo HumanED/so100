@@ -47,6 +47,8 @@ function) has to be **pushed to a branch** first.
    - **`reward`:** a name from `so_arm_warp/rewards.py`: `default` (exactly `SoFetchEnv`'s reward), `legacy` (the
      pre-PPO7 reward), `staged` (six-stage pick and place, with its own task: cube closer, goal on the floor,
      200-step episodes; `log.csv` gets a column per stage), or your own.
+   - **`ent_coef`** (optional, e.g. `dict(..., ent_coef=0.005)`; `kaggle_job.py submit --ent-coef 0.005`): PPO's
+     entropy bonus, which keeps the policy exploring. SB3's default is 0.
    - **`case`:** the physics option.
      - `original_20it` (default): the CPU env's physics with 20 solver iterations instead of 100.
      - `full_elliptic`: 1.4× faster, also transfers; good for quick reward sweeps.

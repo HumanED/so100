@@ -66,8 +66,9 @@ def current_branch():
         return ""
 
 
-def config_cell(branch, hours, num_envs, experiments, resume, mode="variety"):
-    exps = ",\n".join(f'    dict(run_name="{r}", reward="{w}", case="{c}")' for r, w, c in experiments)
+def config_cell(branch, hours, num_envs, experiments, resume, mode="variety", ent_coef=0.0):
+    ent = f", ent_coef={ent_coef}" if ent_coef else ""
+    exps = ",\n".join(f'    dict(run_name="{r}", reward="{w}", case="{c}"{ent})' for r, w, c in experiments)
     res = ", ".join(f'"{k}": "{v}"' for k, v in resume.items())
     return (f'BRANCH = "{branch}"\n'
             f'MODE = "{mode}"                  # "variety": one experiment per T4 | "focus": one experiment on both T4s\n'
@@ -102,7 +103,7 @@ def submit(a):
 
     nb = json.load(open(NOTEBOOK))
     idx = next(i for i, c in enumerate(nb["cells"]) if "EXPERIMENTS = [" in "".join(c["source"]))
-    nb["cells"][idx]["source"] = config_cell(a.branch, a.hours, a.num_envs, experiments, resume, mode)
+    nb["cells"][idx]["source"] = config_cell(a.branch, a.hours, a.num_envs, experiments, resume, mode, a.ent_coef)
     out = a.dir or tempfile.mkdtemp(prefix="kaggle_job_")
     os.makedirs(out, exist_ok=True)
     json.dump(nb, open(os.path.join(out, f"{slug}.ipynb"), "w"), indent=1)
@@ -113,7 +114,7 @@ def submit(a):
     print(f"Job '{user}/{slug}': branch {a.branch}, {a.hours} h, {a.num_envs} envs per experiment, "
           + ("focus (one experiment on both T4s)" if a.focus else "variety (one experiment per T4)"))
     for r, w, c in experiments:
-        print(f"  {r}: reward={w} case={c}" + (f" (resume from {resume[r]})" if r in resume else ""))
+        print(f"  {r}: reward={w} case={c}" + (f" ent_coef={a.ent_coef}" if a.ent_coef else "") + (f" (resume from {resume[r]})" if r in resume else ""))
     if a.dry_run:
         print("Dry run: job folder written to", out)
         return
@@ -157,6 +158,7 @@ def main():
     s.add_argument("--hours", type=float, default=11.0)
     s.add_argument("--num-envs", type=int, default=8192)
     s.add_argument("--focus", action="store_true", help="train one --exp on both T4s (~1.45x faster) instead of one per T4")
+    s.add_argument("--ent-coef", type=float, default=0.0, help="PPO entropy bonus for every --exp (default 0)")
     s.add_argument("--resume-from", default=None, help="earlier job name whose results/models/<run>/final.zip to continue")
     s.add_argument("--accelerator", default="NvidiaTeslaT4")
     s.add_argument("--dir", default=None, help="where to write the job folder (default: a temp dir)")
