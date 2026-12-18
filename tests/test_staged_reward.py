@@ -1,4 +1,4 @@
-"""The "staged" reward (so_arm_warp/rewards.py): a scripted pick-and-place climbs stages 1-7 in order, in SoFetchEnv
+"""The "staged" reward (so_arm_warp/rewards.py): a scripted pick-and-place climbs stages 1-8 in order, in SoFetchEnv
 and in the Warp training physics; shortcuts (closing on nothing, pushing the cube to the goal, dropping it) don't pay.
 
     python tests/test_staged_reward.py        (or: pytest tests/)
@@ -37,7 +37,7 @@ def run(env, fn, plan, edit=None):
         mujoco.mj_step(env.model, env.data, nstep=env.N_SUBSTEPS)
         r, m = fn()
         rewards.append(float(r[0]))
-        first.update({k: t for k in range(1, 8) if m[f"stage{k}"][0] > 0})
+        first.update({k: t for k in range(1, 9) if m[f"stage{k}"][0] > 0})
     return np.array(rewards), first
 
 
@@ -54,12 +54,12 @@ def test_scripted_pick_place_climbs_every_stage():
     plan, _ = pick_place_plan(env)
     rewards, first = run(env, fn, plan)
     print("first reached at step:", first, "final reward", rewards[-1])
-    assert sorted(first) == [1, 2, 3, 4, 5, 6, 7]
-    assert all(first[k] <= first[k + 1] for k in range(1, 7))
+    assert sorted(first) == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert all(first[k] <= first[k + 1] for k in range(1, 8))
     assert len(plan) <= REWARDS["staged"].episode_length
-    assert rewards[-1] == pytest.approx(18.0)                      # put down, released, upright
+    assert rewards[-1] == pytest.approx(22.0)                      # put down, released, upright
     assert np.all(np.diff(rewards) > -0.3)                        # no big dips along a clean pick-and-place
-    assert rewards.min() > -0.1 and rewards.max() <= 18                # barely nudges the cube before gripping
+    assert rewards.min() > -0.1 and rewards.max() <= 22                # barely nudges the cube before gripping
 
 
 def test_closing_on_nothing_is_not_a_grasp():
@@ -70,7 +70,7 @@ def test_closing_on_nothing_is_not_a_grasp():
         if t == 0:
             e.data.qpos[obj:obj + 2] = [0.0, -0.35]
     _, first = run(env, fn, plan, away)
-    assert 3 not in first and 7 not in first
+    assert 3 not in first and 8 not in first
 
 
 def test_pushing_the_cube_onto_the_goal_is_not_success():
@@ -81,7 +81,7 @@ def test_pushing_the_cube_onto_the_goal_is_not_success():
     hold = [np.r_[env.data.qpos[[env.model.joint(n).qposadr[0] for n in
                                  ("robot_Rotation", "robot_Pitch", "robot_Elbow", "robot_Wrist_Pitch", "robot_Wrist_Roll")]], 0.8]] * 30
     _, first = run(env, fn, hold)
-    assert 7 not in first
+    assert 8 not in first
 
 
 def test_dropping_the_cube_mid_carry_loses_the_stage():
@@ -91,7 +91,7 @@ def test_dropping_the_cube_mid_carry_loses_the_stage():
     for c in plan[70:]:
         c[5] = 0.8                                                # jaws open half way through the carry
     rewards, first = run(env, fn, plan)
-    assert 5 in first and 7 not in first
+    assert 5 in first and 8 not in first
     assert rewards[-1] < 5
 
 
@@ -99,7 +99,7 @@ def test_tipping_the_cube_on_an_edge_is_not_lifting():
     """The trained v7 policy "lifted" by gripping the cube tipped ~30 deg with one edge on the floor (centre 7.3 mm up)."""
     from types import SimpleNamespace
     tilt = np.radians(30)
-    def stage4(raise_by):
+    def stages(raise_by, tip_low=0.05):
         centre_z = 0.02 * (np.cos(tilt) + np.sin(tilt)) + raise_by        # edge on the floor when raise_by = 0
         cube = torch.tensor([[0.18, -0.20, centre_z]], dtype=torch.float64)
         quat = torch.tensor([[np.cos(tilt / 2), np.sin(tilt / 2), 0, 0]], dtype=torch.float64)   # about x
@@ -107,13 +107,16 @@ def test_tipping_the_cube_on_an_edge_is_not_lifting():
         env = SimpleNamespace(num_envs=1, device=torch.device("cpu"), cube_pos=cube, cube_quat=quat,
                               jaw_bottom=cube + t([-0.0195, 0, 0]), jaw_top=cube + t([0.0195, 0, 0]),   # squeezing along x
                               jaw_pos=cube + t([-0.0195, 0, 0.015]), goal=t([-0.2, -0.25, 0.02]),
-                              arm_servo_error=torch.zeros(1, 5, dtype=torch.float64))
+                              arm_servo_error=torch.zeros(1, 5, dtype=torch.float64), tip_low=t(tip_low))
         fn = REWARDS["staged"](env)
         _, m = fn()
         assert m["stage3"][0] == 1                                         # it is a grip
-        return bool(m["stage4"][0])
-    assert not stage4(0.0)            # tipped, edge down: centre 7.3 mm up, lowest corner on the floor
-    assert stage4(0.006)              # the whole cube 6 mm up
+        return bool(m["stage4"][0]), bool(m["stage5"][0])
+    assert stages(0.0) == (False, False)      # tipped, edge down: centre 7.3 mm up, lowest corner on the floor
+    assert stages(0.006) == (True, False)     # the whole cube 6 mm up
+    assert stages(0.04) == (True, True)       # 4 cm up
+    # v8 on exact physics: cube squeezed up between jaws whose tips stay pressed on the floor -> not lifted
+    assert stages(0.04, tip_low=0.0) == (False, False)
 
 
 def test_warp_physics_pick_place():
@@ -134,11 +137,11 @@ def test_warp_physics_pick_place():
         _, r, done, _ = env.step(a.repeat(2, 1))
         assert not done.any()
         m = env.last_metrics
-        first.update({k: t for k in range(1, 8) if m[f"stage{k}"][0] > 0})
+        first.update({k: t for k in range(1, 9) if m[f"stage{k}"][0] > 0})
         ret = float(r[0])
     print("Warp: first reached at step:", first, "final reward", ret)
-    assert sorted(first) == [1, 2, 3, 4, 5, 6, 7]
-    assert ret == pytest.approx(18.0, abs=1e-4)
+    assert sorted(first) == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert ret == pytest.approx(22.0, abs=1e-4)
 
 
 if __name__ == "__main__":

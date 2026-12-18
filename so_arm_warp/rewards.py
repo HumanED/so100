@@ -15,6 +15,7 @@ __call__. Everything is a torch tensor with one entry per env, on the GPU. Usefu
 
     env.cube_quat     cube orientation (N, 4), w x y z
     env.arm_servo_error   arm joints' position command minus actual angle (N, 5), rad
+    env.tip_low       lowest point of the two fingertip pads above the floor (N,)
 
 Per-episode state (e.g. "bonus already paid") goes in `state_init`; it's reset automatically when an episode ends.
 `metrics` returned by __call__ are summed per episode and logged; "grasp" and "success" become grasp/success rates,
@@ -116,26 +117,29 @@ def quat_to_axes(q: torch.Tensor) -> torch.Tensor:
 
 @register("staged")
 class StagedReward(Reward):
-    """Pick and place in seven stages. Each step pays the value of the highest stage whose condition holds right now
-    (STAGE_VALUES: 0, 1, 3, 4, 6, 9, 13, 18) + progress towards the next stage (0..1). The gaps grow towards the end,
+    """Pick and place in eight stages. Each step pays the value of the highest stage whose condition holds right now
+    (STAGE_VALUES: 0, 1, 3, 4, 6, 9, 12, 16, 22) + progress towards the next stage (0..1). The gaps grow towards the end,
     so each later stage pays clearly more than staying put in the one before (holding the cube on the floor pays ~4-5,
     getting it 5 mm up 6). Stages are checked against the current state, so dropping the cube drops the reward.
     Until the first grip, pushing the cube away from its start costs up to 1. While gripping on the floor (stage 3),
     half the progress is for not pressing the arm joints against something (command past the actual angle), so
     letting off is rewarded but gripping never pays less than straddling the cube.
     Distances to the gripper are measured from jaw_site, on the fixed jaw, so opening the jaws doesn't move it.
-    Height is the cube's lowest corner above the floor, so tipping the cube on an edge doesn't count as lifting.
+    Lift height is the lower of the cube's lowest corner and the fingertips' lowest point, so neither tipping the cube
+    on an edge nor squeezing it up between jaws pressed on the floor counts as lifting.
 
       0 -> 1  reach        the cube is within 4 cm of jaw_site               progress: closer (70%) + jaws open (30%)
       1 -> 2  line up      jaws parallel to a pair of cube faces (within ~25 deg), open wider than the cube, cube
                            centred between them (1.5 cm)                     progress: turn parallel + open + centre
       2 -> 3  grip         jaws squeezing the cube: gap 3.3-4.05 cm (the 4 cm cube stops them at ~3.85 when
                            squeezed), still parallel and centred             progress: centre + close
-      3 -> 4  off floor    gripped, whole cube 5 mm up             progress: height (per 5 mm) + not pressing
-      4 -> 5  lift         gripped, whole cube 3 cm up                       progress: height (per 3 cm)
-      5 -> 6  carry        gripped, lifted at some point, cube within 3 cm of the goal (x, y)   progress: closer
-      6 -> 7  put down     carried, then released (no longer squeezing), cube on the floor at the goal and upright
-                           (a face flat on the floor)                        progress (in 6): lower it
+      3 -> 4  off floor    gripped, cube and fingertips 5 mm up    progress: height (per 5 mm) + not pressing
+      4 -> 5  lift         gripped, cube and fingertips 3 cm up              progress: height (per 3 cm)
+      5 -> 6  halfway      gripped and off the floor, lifted at some point, cube past half the start-to-goal distance
+                                                                             progress: distance carried (linear)
+      6 -> 7  carry        gripped, lifted at some point, cube within 3 cm of the goal (x, y)   progress: closer (linear)
+      7 -> 8  put down     carried, then released (no longer squeezing), cube on the floor at the goal and upright
+                           (a face flat on the floor)                        progress (in 7): lower it
 
     Task: the cube starts at (0.18, -0.20), 24 cm from the base axis, because at the standard start (32 cm) the jaws
     can't reach around it parallel to its faces. The goal is on the floor at (-0.2, -0.25), since the cube is put
@@ -155,13 +159,17 @@ class StagedReward(Reward):
       v7  holding on the floor paid ~4/step against ~5 for a 3 cm lift: new "off floor" stage at 5 mm, growing stage
           values, and the pressing penalty replaced by "not pressing" progress inside stage 3
       v7 resumed from v4: ~99% "off floor" by tipping the cube ~30 deg in the jaws with one edge still on the floor
-          (the centre rises 2 cm x (cos 30 + sin 30 - 1) = 7.3 mm) -> height is the lowest corner (v8)"""
+          (the centre rises 2 cm x (cos 30 + sin 30 - 1) = 7.3 mm) -> height is the lowest corner (v8)
+      v8  passed off-floor in Warp's 20-iteration physics with a grip that leaves a corner down in exact physics; on
+          `original` physics (resumed) ~99% "lifted" 3 cm, but by squeezing the cube up between jaws pressed on the
+          floor (fixed jaw tip on the floor at 200-400 N, gripper never rising) -> lift height also counts the
+          fingertips, and carrying gets a halfway stage with linear progress (v9). Train on `original` physics."""
     episode_length = 200
     cube_start = (0.18, -0.20)
     goal = (-0.2, -0.25, 0.02)
-    N_STAGES = 7
-    STAGE_VALUES = (0.0, 1.0, 3.0, 4.0, 6.0, 9.0, 13.0, 18.0)
-    state_init = {"gripped": 0.0, "lifted": 0.0, "carried": 0.0, **{f"seen{k}": 0.0 for k in range(1, 8)}}
+    N_STAGES = 8
+    STAGE_VALUES = (0.0, 1.0, 3.0, 4.0, 6.0, 9.0, 12.0, 16.0, 22.0)
+    state_init = {"gripped": 0.0, "lifted": 0.0, "carried": 0.0, **{f"seen{k}": 0.0 for k in range(1, 9)}}
 
     half = 0.02            # half the cube's 4 cm width
     near = 0.04            # cube centre to jaw_site (~2.5 cm when gripped)
@@ -192,8 +200,11 @@ class StagedReward(Reward):
         axes = quat_to_axes(e.cube_quat)
         align = (axes * closing[:, :, None]).sum(1).abs().amax(-1)
         flat = axes[:, 2, :].abs().amax(-1)              # 1 when a cube face is flat on the floor
-        height = cube[:, 2] - self.half * axes[:, 2, :].abs().sum(-1)   # lowest corner above the floor; 0 at rest
+        cube_low = cube[:, 2] - self.half * axes[:, 2, :].abs().sum(-1)   # lowest corner above the floor; 0 at rest
+        height = torch.minimum(cube_low, e.tip_low)    # lift height: the cube and the fingertips both off the floor
         to_goal = torch.linalg.norm(cube[:, :2] - e.goal[:, :2], dim=-1)
+        start = torch.tensor(self.cube_start, device=cube.device, dtype=cube.dtype)
+        trip = torch.linalg.norm(start - e.goal[:, :2], dim=-1)     # start-to-goal distance (x, y), 38 cm by default
 
         near = dist < self.near
         lined_up = near & (align > self.parallel) & (off_centre < 1.5 * self.centred)
@@ -203,10 +214,11 @@ class StagedReward(Reward):
         up = gripped & (height > self.off_floor)
         lifted = gripped & (height > self.lift)
         st["lifted"] = torch.maximum(st["lifted"], lifted.float())
+        halfway = up & (st["lifted"] > 0) & (to_goal < 0.5 * trip)
         over = gripped & (st["lifted"] > 0) & (to_goal < self.over_goal)
         st["carried"] = torch.maximum(st["carried"], over.float())
         placed = ((st["carried"] > 0) & ~gripped & (width > self.squeeze_gap) & (to_goal < self.over_goal)
-                  & (height < self.on_floor) & (flat > self.upright))
+                  & (cube_low < self.on_floor) & (flat > self.upright))
 
         c = lambda x: x.clamp(0, 1)
         pressing = (e.arm_servo_error.abs() - self.press_free).clamp(min=0).sum(-1)
@@ -218,15 +230,16 @@ class StagedReward(Reward):
             0.5 * c((self.near - dist) / 0.015) + 0.5 * c((0.057 - width) / (0.057 - self.squeeze_gap)),  # 2: grip
             0.5 * c(height / self.off_floor) + 0.5 * (1 - c(pressing / self.press_scale)),          # 3: off floor
             c(height / self.lift),                                                                 # 4: lift
-            1 - torch.tanh(to_goal / 0.2),                                                         # 5: carry
-            1 - c(height / self.lift),                                                             # 6: lower
-            torch.zeros_like(dist)]                                                                # 7: done
+            c((trip - to_goal) / (0.5 * trip)),                                                    # 5: to halfway
+            c((0.5 * trip - to_goal) / (0.5 * trip - self.over_goal)),                             # 6: to the goal
+            1 - c(cube_low / self.lift),                                                           # 7: lower
+            torch.zeros_like(dist)]                                                                # 8: done
         stage = torch.zeros_like(dist, dtype=torch.long)
-        for k, cond in enumerate((near, ready, gripped, up, lifted, over, placed), start=1):
+        for k, cond in enumerate((near, ready, gripped, up, lifted, halfway, over, placed), start=1):
             stage = torch.where(cond, torch.full_like(stage, k), stage)
         values = torch.tensor(self.STAGE_VALUES, device=cube.device, dtype=cube.dtype)
         reward = values[stage] + torch.stack(progress, 1).gather(1, stage[:, None])[:, 0]
-        pushed = torch.linalg.norm(cube[:, :2] - torch.tensor(self.cube_start, device=cube.device, dtype=cube.dtype), dim=-1)
+        pushed = torch.linalg.norm(cube[:, :2] - start, dim=-1)
         reward = reward - (st["gripped"] == 0) * (self.push_penalty * pushed).clamp(max=1.0)
 
         metrics = {}
@@ -250,6 +263,7 @@ class SoFetchEnvView:
         self._obj = slice(adr, adr + 7)
         self._sites = {n: m.site(n).id for n in ("jaw_site", "jaw_top_site", "jaw_bottom_site")}
         self._pads = [m.geom(f"{s}_jaw_pad_{i}").id for s in ("fixed", "moving") for i in (3, 4)]
+        self._tips = [m.geom(f"{s}_jaw_pad_1").id for s in ("fixed", "moving")]
         acts = [i for i in range(m.nu) if m.joint(int(m.actuator_trnid[i, 0])).name != "robot_Jaw"]
         self._arm_acts, self._arm_act_q = acts, [m.jnt_qposadr[m.actuator_trnid[i, 0]] for i in acts]
 
@@ -262,6 +276,12 @@ class SoFetchEnvView:
     jaw_top = property(lambda s: s._t(s.e.data.site_xpos[s._sites["jaw_top_site"]]))
     jaw_bottom = property(lambda s: s._t(s.e.data.site_xpos[s._sites["jaw_bottom_site"]]))
     goal = property(lambda s: s._t(s.e.goal))
+    @property
+    def tip_low(self):
+        d, m = self.e.data, self.e.model
+        z = [d.geom_xpos[g][2] - (abs(d.geom_xmat[g].reshape(3, 3)[2]) * m.geom_size[g]).sum() for g in self._tips]
+        return torch.tensor([min(z)], dtype=torch.float64)
+
     arm_servo_error = property(lambda s: s._t(s.e.data.ctrl[s._arm_acts] - s.e.data.qpos[s._arm_act_q]))
 
     @property

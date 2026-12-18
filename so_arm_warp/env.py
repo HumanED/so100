@@ -37,6 +37,7 @@ class FetchWarpEnv:
         # zero-copy views of the Warp state
         self.qpos, self.qvel, self.ctrl = wp.to_torch(dw.qpos), wp.to_torch(dw.qvel), wp.to_torch(dw.ctrl)
         self._site_xpos, self._geom_xpos = wp.to_torch(dw.site_xpos), wp.to_torch(dw.geom_xpos)
+        self._geom_xmat = wp.to_torch(dw.geom_xmat)
         self._time, self._warm = wp.to_torch(dw.time), wp.to_torch(dw.qacc_warmstart)
         self._act = wp.to_torch(dw.act) if m.na else None
 
@@ -45,6 +46,8 @@ class FetchWarpEnv:
         self._i_rq, self._i_rv, self._i_obj, self._jaw = t(idx.robot_qpos), t(idx.robot_qvel), t(idx.object_qpos), idx.jaw_site
         self._jaw_top, self._jaw_bottom = m.site("jaw_top_site").id, m.site("jaw_bottom_site").id
         self._pads = t([m.geom(f"{s}_jaw_pad_{i}").id for s in ("fixed", "moving") for i in (3, 4)])
+        tips = [m.geom(f"{s}_jaw_pad_1").id for s in ("fixed", "moving")]   # the pads at the fingertips
+        self._tips, self._tip_size = t(tips), t(m.geom_size[tips], torch.float32)
         arm_acts = [i for i in range(m.nu) if m.joint(int(m.actuator_trnid[i, 0])).name != "robot_Jaw"]
         self._arm_acts = t(arm_acts)                   # actuators of the 5 arm joints (not the jaw)
         self._arm_act_q = t([m.jnt_qposadr[m.actuator_trnid[i, 0]] for i in arm_acts])
@@ -78,6 +81,13 @@ class FetchWarpEnv:
     @property
     def cube_quat(self):
         return self.qpos[:, self._i_obj[3:7]]
+
+    @property
+    def tip_low(self):
+        """(N,) lowest point of the two fingertip pads (boxes) above the floor."""
+        R = self._geom_xmat[:, self._tips].reshape(-1, 2, 3, 3)
+        z = self._geom_xpos[:, self._tips, 2] - (R[:, :, 2, :].abs() * self._tip_size).sum(-1)
+        return z.min(-1).values
 
     @property
     def arm_servo_error(self):
