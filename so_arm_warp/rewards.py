@@ -121,7 +121,8 @@ class StagedReward(Reward):
     is worth more than any amount of progress in the one before. Stages are checked against the current state, so
     dropping the cube drops the reward. Until the first grip, pushing the cube away from its start costs up to 1.
     Distances to the gripper are measured from jaw_site, on the fixed jaw, so opening the jaws doesn't move it.
-    Pressing an arm joint against something (command more than 0.15 rad past its actual angle) costs up to 1.
+    While gripping, pressing an arm joint against something (command more than 0.15 rad past its actual angle) costs
+    up to 1.
 
       0 -> 1  reach     the cube is within 4 cm of jaw_site                  progress: closer (70%) + jaws open (30%)
       1 -> 2  line up   jaws parallel to a pair of cube faces (within ~25 deg), open wider than the cube (4.5 cm),
@@ -154,7 +155,11 @@ class StagedReward(Reward):
     v5 (v4 squeezed the cube in ~100% of episodes and a scripted lift from its grip works, but it held the shoulder
     command 1.5 rad below where the joint was, pressing the arm into the floor, so a few bins of exploration couldn't
     move anything; it never lifted): `press_penalty` per radian of arm servo error beyond `press_free`, capped at 1.
-    Train with a small entropy bonus too (train_sb3 --ent-coef 0.005)."""
+    Train with a small entropy bonus too (train_sb3 --ent-coef 0.005).
+
+    v6 (v5 never reached the cube in 30 min: with absolute position control a fast swing leaves the joints lagging
+    their targets, so the penalty also charged ordinary moves and any contact near the cube): the pressing penalty
+    applies only while gripping (stages 3-5), where pressing is what blocks the lift."""
     episode_length = 200
     cube_start = (0.18, -0.20)
     goal = (-0.2, -0.25, 0.02)
@@ -222,7 +227,8 @@ class StagedReward(Reward):
         pushed = torch.linalg.norm(cube[:, :2] - torch.tensor(self.cube_start, device=cube.device, dtype=cube.dtype), dim=-1)
         reward = reward - (st["gripped"] == 0) * (self.push_penalty * pushed).clamp(max=1.0)
         pressing = (e.arm_servo_error.abs() - self.press_free).clamp(min=0).sum(-1)
-        reward = reward - (self.press_penalty * pressing).clamp(max=1.0)
+        holding = (stage >= 3) & (stage <= 5)
+        reward = reward - holding * (self.press_penalty * pressing).clamp(max=1.0)
 
         metrics = {}
         for k in range(1, 7):
