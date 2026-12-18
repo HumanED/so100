@@ -88,6 +88,12 @@ for i, ex in enumerate(runs):
     if ex.get("ent_coef"):                                   # optional: PPO entropy bonus for this experiment
         cmd += ["--ent-coef", str(ex["ent_coef"])]
     ck = RESUME.get(ex["run_name"])
+    if ck and not os.path.exists(ck):   # Kaggle's mount path for another notebook's output varies: search for it
+        tail = os.path.join(*ck.split("/")[-4:])          # results/models/<run>/final.zip
+        found = sorted(glob.glob(f"/kaggle/input/**/{tail}", recursive=True))
+        print("checkpoint not at", ck, "- found:", found or "nothing;", "under /kaggle/input:",
+              sorted(glob.glob("/kaggle/input/*/*"))[:20])
+        ck = found[0] if found else ck
     if ck and os.path.exists(ck):
         cmd += ["--resume", ck]
     elif ck:
