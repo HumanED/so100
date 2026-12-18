@@ -120,8 +120,9 @@ class StagedReward(Reward):
     (STAGE_VALUES: 0, 1, 3, 4, 6, 9, 13, 18) + progress towards the next stage (0..1). The gaps grow towards the end,
     so each later stage pays clearly more than staying put in the one before (holding the cube on the floor pays ~4-5,
     getting it 5 mm up 6). Stages are checked against the current state, so dropping the cube drops the reward.
-    Until the first grip, pushing the cube away from its start costs up to 1. While holding the cube (stages 3-6),
-    pressing an arm joint against something (command more than 0.15 rad past its actual angle) costs up to 1.
+    Until the first grip, pushing the cube away from its start costs up to 1. While gripping on the floor (stage 3),
+    half the progress is for not pressing the arm joints against something (command past the actual angle), so
+    letting off is rewarded but gripping never pays less than straddling the cube.
     Distances to the gripper are measured from jaw_site, on the fixed jaw, so opening the jaws doesn't move it.
 
       0 -> 1  reach        the cube is within 4 cm of jaw_site               progress: closer (70%) + jaws open (30%)
@@ -129,7 +130,7 @@ class StagedReward(Reward):
                            centred between them (1.5 cm)                     progress: turn parallel + open + centre
       2 -> 3  grip         jaws squeezing the cube: gap 3.3-4.05 cm (the 4 cm cube stops them at ~3.85 when
                            squeezed), still parallel and centred             progress: centre + close
-      3 -> 4  off floor    gripped, cube 5 mm up                             progress: height (per 5 mm)
+      3 -> 4  off floor    gripped, cube 5 mm up                   progress: height (per 5 mm) + not pressing
       4 -> 5  lift         gripped, cube 3 cm up                             progress: height (per 3 cm)
       5 -> 6  carry        gripped, lifted at some point, cube within 3 cm of the goal (x, y)   progress: closer
       6 -> 7  put down     carried, then released (no longer squeezing), cube on the floor at the goal and upright
@@ -148,8 +149,10 @@ class StagedReward(Reward):
       v3  "gripped" ~100% by straddling the cube at 4.1-4.4 cm without squeezing -> grip needs <= 4.05 cm (v4)
       v4  squeezed ~100% but pressed the shoulder 1.5 rad into the floor, so small moves did nothing -> pressing
           penalty (v5), which also charged ordinary fast moves and stopped it reaching; only while holding (v6)
-      v7  holding on the floor still paid ~4/step against ~5 for a 3 cm lift: new "off floor" stage at 5 mm and
-          growing stage values"""
+      v6  pressing penalty only while holding: it then straddled the cube at 4.33 cm instead of squeezing (grip
+          minus the penalty paid less than straddling) and still pressed the shoulder 3.7 rad; 50-70% grip, no lift
+      v7  holding on the floor paid ~4/step against ~5 for a 3 cm lift: new "off floor" stage at 5 mm, growing stage
+          values, and the pressing penalty replaced by "not pressing" progress inside stage 3"""
     episode_length = 200
     cube_start = (0.18, -0.20)
     goal = (-0.2, -0.25, 0.02)
@@ -171,7 +174,8 @@ class StagedReward(Reward):
     upright = 0.97
     push_penalty = 5.0     # per metre the cube is pushed (x, y) from its start before the first grip; 6 cm -> -0.3
     press_free = 0.15      # rad of arm servo error allowed per joint (the scripted pick-and-place stays under ~0.3)
-    press_penalty = 0.3    # per rad beyond that, summed over the arm joints, capped at 1; v4's pressing -> ~0.57
+    press_scale = 3.0      # rad of servo error beyond that (summed over the arm joints) that cancels stage 3's
+                           # "not pressing" progress; v4 / v6 pressed ~2-4 rad
 
     def __call__(self):
         e, st = self.env, self.state
@@ -202,13 +206,14 @@ class StagedReward(Reward):
                   & (height < self.on_floor) & (flat > self.upright))
 
         c = lambda x: x.clamp(0, 1)
+        pressing = (e.arm_servo_error.abs() - self.press_free).clamp(min=0).sum(-1)
         opened = c((width - 0.02) / (self.open_gap + 0.005 - 0.02))
         progress = [
             0.7 * (1 - torch.tanh(dist / 0.2)) + 0.3 * opened,                                     # 0: reach
             (c((align - 0.7) / (self.parallel - 0.7)) + opened                                     # 1: line up
              + c((0.04 - off_centre) / (0.04 - 1.5 * self.centred))) / 3,
             0.5 * c((self.near - dist) / 0.015) + 0.5 * c((0.057 - width) / (0.057 - self.squeeze_gap)),  # 2: grip
-            c(height / self.off_floor),                                                            # 3: off floor
+            0.5 * c(height / self.off_floor) + 0.5 * (1 - c(pressing / self.press_scale)),          # 3: off floor
             c(height / self.lift),                                                                 # 4: lift
             1 - torch.tanh(to_goal / 0.2),                                                         # 5: carry
             1 - c(height / self.lift),                                                             # 6: lower
@@ -220,9 +225,6 @@ class StagedReward(Reward):
         reward = values[stage] + torch.stack(progress, 1).gather(1, stage[:, None])[:, 0]
         pushed = torch.linalg.norm(cube[:, :2] - torch.tensor(self.cube_start, device=cube.device, dtype=cube.dtype), dim=-1)
         reward = reward - (st["gripped"] == 0) * (self.push_penalty * pushed).clamp(max=1.0)
-        pressing = (e.arm_servo_error.abs() - self.press_free).clamp(min=0).sum(-1)
-        holding = (stage >= 3) & (stage <= 6)
-        reward = reward - holding * (self.press_penalty * pressing).clamp(max=1.0)
 
         metrics = {}
         for k in range(1, self.N_STAGES + 1):
