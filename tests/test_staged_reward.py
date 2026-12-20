@@ -144,6 +144,39 @@ def test_warp_physics_pick_place():
     assert ret == pytest.approx(22.0, abs=1e-4)
 
 
+def test_scripted_starts():
+    """Reward.start_frac: episodes start from the scripted run's states (tools/make_start_states.py) with the reward's
+    latches set; in Warp's exact physics a gripped, lifted state held still stays gripped and off the floor."""
+    pytest.importorskip("mujoco_warp")
+    from so_arm_warp.env import FetchWarpEnv
+    from so_arm_warp.physics import PhysicsConfig
+    n = 8
+    env = FetchWarpEnv(n, PhysicsConfig(case="original"), reward="staged", device="cpu", start_frac=1.0)
+    b = {k: v.numpy() for k, v in env._bank.items()}
+    env.reset()
+    assert env.scripted.all()
+    row = [int(np.abs(b["qpos"] - q).sum(1).argmin()) for q in env.qpos.numpy()]
+    np.testing.assert_allclose(env.qpos.numpy(), b["qpos"][row], atol=1e-6)
+    np.testing.assert_allclose(env.obs[:, 19:22].numpy(), b["sites"][row, 0], atol=1e-6)   # observed jaw_site
+    np.testing.assert_allclose(env.reward_fn.state["lifted"].numpy(), b["state_lifted"][row])
+    lifted = np.flatnonzero(b["state_lifted"] > 0)
+    idx = torch.as_tensor(lifted[np.linspace(0, len(lifted) - 1, n).astype(int)])  # spread over lift, carry, lower
+    env.qpos[:], env.qvel[:], env.ctrl[:] = env._bank["qpos"][idx], env._bank["qvel"][idx], env._bank["ctrl"][idx]
+    env._jaw_r[:] = env._bank["sites"][idx, 0]
+    env.reward_fn.reset(torch.ones(n, dtype=torch.bool))
+    for k in ("gripped", "lifted", "carried"):
+        env.reward_fn.state[k][:] = env._bank["state_" + k][idx]
+    a = (env._bank["ctrl"][idx] - env._center) / env._half                 # hold the recorded command
+    for _ in range(10):
+        _, r, done, _ = env.step(a)
+    print("held scripted states, reward:", r.numpy().round(2), "cube z:", env.cube_pos[:, 2].numpy().round(3))
+    assert not done.any()
+    assert (r.numpy() >= 6).all()                                          # still gripped and off the floor (stage >= 4)
+    plain = FetchWarpEnv(n, PhysicsConfig(case="original_20it"), reward="staged", device="cpu", start_frac=0.0)
+    plain.reset()
+    assert not plain.scripted.any() and plain._bank is None
+
+
 if __name__ == "__main__":
     for name, f in list(globals().items()):
         if name.startswith("test_"):

@@ -45,8 +45,9 @@ function) has to be **pushed to a branch** first.
    - **`MODE`:** `"variety"` trains both experiments, one per T4. `"focus"` trains only the first one, with its envs
      split over both T4s (~1.45× faster).
    - **`reward`:** a name from `so_arm_warp/rewards.py`: `default` (exactly `SoFetchEnv`'s reward), `legacy` (the
-     pre-PPO7 reward), `staged` (seven-stage pick and place, with its own task: cube closer, goal on the floor,
-     200-step episodes; `log.csv` gets a column per stage), or your own.
+     pre-PPO7 reward), `staged` (eight-stage pick and place, with its own task: cube closer, goal on the floor,
+     200-step episodes, a quarter of episodes started part-way through a scripted pick; `log.csv` gets a column per
+     stage, counting only episodes from the normal start), or your own.
    - **`ent_coef`** (optional, e.g. `dict(..., ent_coef=0.005)`; `kaggle_job.py submit --ent-coef 0.005`): PPO's
      entropy bonus, which keeps the policy exploring. SB3's default is 0.
    - **`case`:** the physics option.
@@ -123,7 +124,8 @@ Some rules to know:
 2. Add a class to [`so_arm_warp/rewards.py`](../so_arm_warp/rewards.py) with `@register("your_name")`. The file's
    docstring lists everything a reward can use: cube, jaw, pad and goal positions, the observation, and the step count.
    A reward can also set its own task (`episode_length`, `cube_start`, `goal`), as `staged` does; training and
-   `eval_sb3.py` both apply it.
+   `eval_sb3.py` both apply it. `start_states` / `start_frac` start some training episodes from recorded states
+   (`tools/make_start_states.py`).
 3. Optionally check it runs on your laptop (CPU, slow but enough to catch errors):
    `python -m so_arm_warp.train_sb3 --run-name test --reward your_name --num-envs 16 --batch-size 64 --total-steps 3000 --device cpu`.
 4. **Push the branch.** Then run it with option A (set `BRANCH`) or option B (`--branch <you>-reward-x --exp me-x:your_name`).

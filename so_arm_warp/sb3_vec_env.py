@@ -42,13 +42,15 @@ def _reset_info() -> dict:
 
 class SoFetchWarpVecEnv(VecEnv):
     def __init__(self, num_envs: int = 4096, physics: str = "original_20it", reward: str = "default",
-                 device: Optional[str] = None, seed: int = 0, devices: Optional[Sequence[str]] = None):
+                 device: Optional[str] = None, seed: int = 0, devices: Optional[Sequence[str]] = None,
+                 start_frac: Optional[float] = None):
         self.N_DISCRETE, self.render_mode = N_DISCRETE, None
         devices = list(devices) if devices else [device]
         if num_envs % len(devices):
             raise ValueError(f"num_envs={num_envs} must split evenly across {len(devices)} devices")
         per = num_envs // len(devices)
-        self.envs = [FetchWarpEnv(per, PhysicsConfig(case=physics), reward=reward, device=d, seed=seed + k) for k, d in enumerate(devices)]
+        self.envs = [FetchWarpEnv(per, PhysicsConfig(case=physics), reward=reward, device=d, seed=seed + k,
+                                  start_frac=start_frac) for k, d in enumerate(devices)]
         self.env = self.envs[0]                     # holds env 0 (TensorboardCallback's info dict)
         self.MAX_TIMESTEPS = self.env.episode_length  # 100 (SoFetchEnv's) unless the reward asks for another
         self._slices = [slice(k * per, (k + 1) * per) for k in range(len(devices))]
@@ -88,10 +90,13 @@ class SoFetchWarpVecEnv(VecEnv):
                 succ = (info["episode"].get("success", zero) > 0).cpu().numpy()
                 grasp = (info["episode"].get("grasp", zero) > 0).cpu().numpy()
                 stages = [k for k in range(1, 11) if f"stage{k}" in info["episode"]]
+                scripted = info.get("scripted", torch.zeros(len(idx), dtype=torch.bool)).cpu().numpy()
                 top = sum((info["episode"][f"stage{k}"] > 0).long() for k in stages).cpu().numpy() if stages else None
                 for j, i in enumerate(idx):
                     infos[i] = {"terminal_observation": term[j], "TimeLimit.truncated": bool(trunc[j]),
                                 "is_success": int(succ[j]), "grasped": int(grasp[j])}
+                    if scripted[j]:
+                        infos[i]["scripted_start"] = True    # began part-way through the scripted run: not counted in rates
                     if top is not None:
                         infos[i]["max_stage"] = int(top[j])   # staged rewards: highest stage reached
                         infos[i]["n_stages"] = len(stages)

@@ -6,6 +6,7 @@ for a different episode length, cube start or goal (Reward.episode_length / cube
 Actions are continuous in [-1, 1] per motor, mapped to the actuator control range exactly as SoFetchEnv maps its
 11 discrete bins (absolute position control). Rewards come from so_arm_warp.rewards.
 """
+import os
 from typing import Dict, Optional, Sequence
 
 import mujoco
@@ -21,9 +22,10 @@ from .rewards import REWARDS
 class FetchWarpEnv:
     def __init__(self, num_envs: int, physics: PhysicsConfig = PhysicsConfig(), reward: str = "default",
                  episode_length: Optional[int] = None, fixed_goal="task", goal_low=GOAL_MIN, goal_high=GOAL_MAX,
-                 device: Optional[str] = None, seed: int = 0):
+                 device: Optional[str] = None, seed: int = 0, start_frac: Optional[float] = None):
         """episode_length None and fixed_goal "task" take the reward's task settings (else 100 steps, FIXED_GOAL);
-        fixed_goal None draws a random goal per episode."""
+        fixed_goal None draws a random goal per episode. start_frac None takes the reward's (Reward.start_frac: the
+        fraction of episodes started from its bank of scripted states); 0 always starts from the task's start."""
         import warp as wp
         self.wp = wp
         task = REWARDS[reward]
@@ -62,6 +64,17 @@ class FetchWarpEnv:
         self._jaw_top0 = t(d.site_xpos[self._jaw_top], torch.float32)
         self._jaw_bottom0 = t(d.site_xpos[self._jaw_bottom], torch.float32)
         self._pads0 = t(d.geom_xpos[[m.geom(f"{s}_jaw_pad_{i}").id for s in ("fixed", "moving") for i in (3, 4)]], torch.float32)
+        # per-env copies: a scripted start has its own jaw / pad positions until the first step
+        self._jaw_r, self._jaw_top_r, self._jaw_bottom_r = (x.repeat(num_envs, 1) for x in (self._jaw0, self._jaw_top0, self._jaw_bottom0))
+        self._pads_r = self._pads0.repeat(num_envs, 1, 1)
+        self.start_frac = task.start_frac if start_frac is None else start_frac
+        self._bank = None
+        if self.start_frac > 0 and task.start_states:
+            path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "start_states", task.start_states)
+            self._bank = {k: torch.as_tensor(v, dtype=torch.float32, device=self.device) for k, v in np.load(path).items()}
+            if self._bank["qpos"].shape[1] != m.nq or self._bank["qvel"].shape[1] != m.nv:
+                raise ValueError(f"{path} was recorded for a different model (nq / nv)")
+        self.scripted = torch.zeros(num_envs, dtype=torch.bool, device=self.device)   # this episode began from the bank
 
         self.gen = torch.Generator(device=self.device).manual_seed(seed)
         self._fixed_goal = None if fixed_goal is None else t(fixed_goal, torch.float32)
@@ -96,19 +109,19 @@ class FetchWarpEnv:
 
     @property
     def jaw_pos(self):
-        return torch.where(self._fresh[:, None], self._jaw0, self._site_xpos[:, self._jaw])
+        return torch.where(self._fresh[:, None], self._jaw_r, self._site_xpos[:, self._jaw])
 
     @property
     def jaw_top(self):
-        return torch.where(self._fresh[:, None], self._jaw_top0, self._site_xpos[:, self._jaw_top])
+        return torch.where(self._fresh[:, None], self._jaw_top_r, self._site_xpos[:, self._jaw_top])
 
     @property
     def jaw_bottom(self):
-        return torch.where(self._fresh[:, None], self._jaw_bottom0, self._site_xpos[:, self._jaw_bottom])
+        return torch.where(self._fresh[:, None], self._jaw_bottom_r, self._site_xpos[:, self._jaw_bottom])
 
     @property
     def pad_mid(self):
-        pads = torch.where(self._fresh[:, None, None], self._pads0, self._geom_xpos[:, self._pads])
+        pads = torch.where(self._fresh[:, None, None], self._pads_r, self._geom_xpos[:, self._pads])
         return 0.5 * (pads[:, :2].mean(1) + pads[:, 2:].mean(1))
 
     @property
@@ -136,6 +149,23 @@ class FetchWarpEnv:
         self.t[mask] = 0
         self._fresh[mask] = True
         self.reward_fn.reset(mask)
+        self._jaw_r[mask], self._jaw_top_r[mask], self._jaw_bottom_r[mask] = self._jaw0, self._jaw_top0, self._jaw_bottom0
+        self._pads_r[mask] = self._pads0
+        self.scripted[mask] = False
+        if self._bank is not None:
+            b = self._bank
+            pick = mask & (torch.rand(self.num_envs, generator=self.gen, device=self.device) < self.start_frac)
+            if pick.any():
+                i = torch.randint(len(b["qpos"]), (int(pick.sum()),), generator=self.gen, device=self.device)
+                self.qpos[pick], self.qvel[pick], self.ctrl[pick] = b["qpos"][i], b["qvel"][i], b["ctrl"][i]
+                if self._act is not None:
+                    self._act[pick] = b["act"][i]
+                self._jaw_r[pick], self._jaw_top_r[pick], self._jaw_bottom_r[pick] = b["sites"][i, 0], b["sites"][i, 1], b["sites"][i, 2]
+                self._pads_r[pick] = b["pads"][i]
+                for k, v in self.reward_fn.state.items():
+                    if "state_" + k in b:
+                        v[pick] = b["state_" + k][i].to(v.dtype)
+                self.scripted |= pick
         for v in self._ep_sums.values():
             v[mask] = 0
 
@@ -176,6 +206,7 @@ class FetchWarpEnv:
         info = {"timeout": timeout & ~bad, "unstable": bad}
         if done.any():
             info["episode"] = {k: v[done].clone() for k, v in self._ep_sums.items()}
+            info["scripted"] = self.scripted[done].clone()   # began part-way through the scripted run
             info["terminal_obs"] = obs[done].clone()   # last obs of each finished episode, before auto-reset
             self._reset_worlds(done)
             obs = torch.where(done[:, None], self.obs, obs)

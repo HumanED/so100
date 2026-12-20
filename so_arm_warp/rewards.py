@@ -44,6 +44,10 @@ class Reward:
     episode_length: Optional[int] = None
     cube_start: Optional[Tuple[float, float]] = None     # cube centre x, y at reset (it rests on the floor)
     goal: Optional[Tuple[float, float, float]] = None    # fixed goal position
+    # Scripted starts: FetchWarpEnv starts this fraction of episodes from a random state of so_arm_warp/start_states/
+    # <start_states> (made by tools/make_start_states.py), with state_init's keys set to the bank's "state_<key>".
+    start_states: Optional[str] = None
+    start_frac: float = 0.0
 
     def __init__(self, env):
         self.env = env
@@ -163,10 +167,16 @@ class StagedReward(Reward):
       v8  passed off-floor in Warp's 20-iteration physics with a grip that leaves a corner down in exact physics; on
           `original` physics (resumed) ~99% "lifted" 3 cm, but by squeezing the cube up between jaws pressed on the
           floor (fixed jaw tip on the floor at 200-400 N, gripper never rising) -> lift height also counts the
-          fingertips, and carrying gets a halfway stage with linear progress (v9). Train on `original` physics."""
+          fingertips, and carrying gets a halfway stage with linear progress (v9). Train on `original` physics.
+      v9  resumed from v8: fingertips came off the floor in up to 12% of episodes, then it fell back to holding the cube on
+          the floor. Found then: in Warp a firm squeeze reads 3.28-3.33 cm, so the 3.3 cm "gripped" floor flickered and
+          only a light squeeze (too light to lift without the floor) was reliably paid -> floor 2.9 cm, and a quarter of
+          episodes start part-way through the scripted pick-and-place (start_frac) so a real lift is experienced (v10)."""
     episode_length = 200
     cube_start = (0.18, -0.20)
     goal = (-0.2, -0.25, 0.02)
+    start_states = "staged.npz"   # the scripted pick-and-place, descent to lowering (tools/make_start_states.py)
+    start_frac = 0.25             # of training episodes start part-way through it; left out of the stage rates
     N_STAGES = 8
     STAGE_VALUES = (0.0, 1.0, 3.0, 4.0, 6.0, 9.0, 12.0, 16.0, 22.0)
     state_init = {"gripped": 0.0, "lifted": 0.0, "carried": 0.0, **{f"seen{k}": 0.0 for k in range(1, 9)}}
@@ -176,7 +186,8 @@ class StagedReward(Reward):
     centred = 0.01         # cube centre off the jaws' midpoint along the closing direction
     parallel = 0.90        # |closing direction . a cube axis| (cos 25 deg); 1 = exactly parallel
     open_gap = 0.045       # jaws open wider than the cube
-    gripped_gap = 0.033    # the gap squeezing the cube is ~3.85 cm; with nothing between it closes to ~1.8 cm
+    gripped_gap = 0.029    # a firm squeeze reads ~3.8 cm in CPU MuJoCo but 3.28-3.33 cm in Warp (its mesh contacts let the
+                           # pads sink ~2.5 mm into the cube); empty jaws close to 2.5 cm (command 0) or 1.8 cm (fully)
     squeeze_gap = 0.0405   # at most this gap counts as gripping; 4.1-4.4 cm just straddles the cube without force
     off_floor = 0.005      # first lift milestone: a gripped cube resting on the floor has its lowest corner within ~1 mm
     lift = 0.03

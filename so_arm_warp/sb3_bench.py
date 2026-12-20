@@ -85,6 +85,8 @@ class Timing(BaseCallback):
     def _on_step(self):
         for i in np.flatnonzero(self.locals["dones"]):
             info = self.locals["infos"][i]
+            if info.get("scripted_start"):   # began part-way through the scripted run (Reward.start_frac)
+                continue
             self.eps += 1
             self.grasps += info.get("grasped", 0)
             self.succ += info.get("is_success", 0)
