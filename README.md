@@ -48,7 +48,7 @@ about the reward rather than speed. Every measurement, including what failed (MJ
   half way, carry over the goal, put it down upright on the floor at the goal. It changes the task: the cube starts 24 cm from the base instead of
   32 cm (out of reach for a parallel grip), the goal is on the floor, and episodes are 200 steps. A scripted
   pick-and-place reaches every stage (`tests/test_staged_reward.py`), and `eval_sb3.py` scores staged runs on the
-  staged task. A quarter of training episodes start part-way through that scripted run (`Reward.start_frac`, states
+  staged task. Half of training episodes start part-way through that scripted run (`Reward.start_frac`, states
   in `so_arm_warp/start_states/`, made by `tools/make_start_states.py`); they're left out of the logged rates.
 - **Physics (`--physics`):**
   - `original_20it` (default): `SoFetchEnv`'s model and solver with 20 iterations instead of 100.

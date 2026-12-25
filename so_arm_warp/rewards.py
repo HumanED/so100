@@ -171,12 +171,14 @@ class StagedReward(Reward):
       v9  resumed from v8: fingertips came off the floor in up to 12% of episodes, then it fell back to holding the cube on
           the floor. Found then: in Warp a firm squeeze reads 3.28-3.33 cm, so the 3.3 cm "gripped" floor flickered and
           only a light squeeze (too light to lift without the floor) was reliably paid -> floor 2.9 cm, and a quarter of
-          episodes start part-way through the scripted pick-and-place (start_frac) so a real lift is experienced (v10)."""
+          episodes start part-way through the scripted pick-and-place (start_frac) so a real lift is experienced (v10). v10 resumed from v9 for 40 min: still held the cube on the floor, and from a scripted lifted or
+          carrying state it went straight back to its floor grip -> half the episodes start scripted, trained from scratch
+          (v11)."""
     episode_length = 200
     cube_start = (0.18, -0.20)
     goal = (-0.2, -0.25, 0.02)
     start_states = "staged.npz"   # the scripted pick-and-place, descent to lowering (tools/make_start_states.py)
-    start_frac = 0.25             # of training episodes start part-way through it; left out of the stage rates
+    start_frac = 0.5              # of training episodes start part-way through it; left out of the stage rates
     N_STAGES = 8
     STAGE_VALUES = (0.0, 1.0, 3.0, 4.0, 6.0, 9.0, 12.0, 16.0, 22.0)
     state_init = {"gripped": 0.0, "lifted": 0.0, "carried": 0.0, **{f"seen{k}": 0.0 for k in range(1, 9)}}
