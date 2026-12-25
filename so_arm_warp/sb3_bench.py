@@ -49,12 +49,15 @@ def gpu_list(gpus):
 
 
 class Timing(BaseCallback):
-    """Splits wall time into rollout collection (env + policy forward) and the PPO update. Counts grasps / successes."""
+    """Splits wall time into rollout collection (env + policy forward) and the PPO update. Counts grasps / successes,
+    and for staged rewards the share of episodes reaching each stage (stage1, stage2, ... columns)."""
 
     def __init__(self, csv=None):
         super().__init__()
         self.rollout_s, self.t_start, self.csv, self.rows = 0.0, None, csv, []
         self.eps, self.grasps, self.succ = 0, 0, 0
+        self.stages = np.zeros(11, dtype=np.int64)  # stages[k]: episodes that reached stage k
+        self.n_stages = 0                           # staged rewards report info["max_stage"] / ["n_stages"]
 
     def _on_training_start(self):
         if not hasattr(self, "t0"):   # learn() is called repeatedly; time from the first call
@@ -70,18 +73,26 @@ class Timing(BaseCallback):
                        ep_rew_mean=float(np.mean([e["r"] for e in self.model.ep_info_buffer])),
                        grasp_rate=self.grasps / self.eps, success_rate=self.succ / self.eps,
                        steps_per_s=round((self.num_timesteps - self.step0) / (time.time() - self.t0)))
+            if self.n_stages:
+                row.update({f"stage{k}": round(float(self.stages[k]) / self.eps, 4) for k in range(1, self.n_stages + 1)})
             self.rows.append(row)
             print(row, flush=True)
             import pandas as pd
             pd.DataFrame(self.rows).to_csv(self.csv, index=False)
             self.eps = self.grasps = self.succ = 0
+            self.stages[:] = 0
 
     def _on_step(self):
         for i in np.flatnonzero(self.locals["dones"]):
             info = self.locals["infos"][i]
+            if info.get("scripted_start"):   # began part-way through the scripted run (Reward.start_frac)
+                continue
             self.eps += 1
             self.grasps += info.get("grasped", 0)
             self.succ += info.get("is_success", 0)
+            if "max_stage" in info:
+                self.n_stages = max(self.n_stages, info.get("n_stages", 6))
+                self.stages[1:info["max_stage"] + 1] += 1
         return True
 
 
