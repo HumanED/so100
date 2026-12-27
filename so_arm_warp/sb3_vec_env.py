@@ -125,6 +125,11 @@ class SoFetchWarpVecEnv(VecEnv):
             i["is_success"] = 1
         i["TimeLimit.truncated"] = False
 
+    def physics_usage(self) -> dict:
+        """Worst contact-pool / constraint-row use over the GPUs (>= 1: overflow, contacts dropped)."""
+        u = [e.batch.usage() for e in self.envs]
+        return {k: max(x[k] for x in u) for k in u[0]}
+
     def close(self) -> None:
         pass
 

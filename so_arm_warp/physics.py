@@ -20,10 +20,13 @@ from .scene import SCENE_XML, FetchConfig, build_mj_model, settled_initial_state
 
 CASES = ("simplified", "filtered", "full", "original", "full_2ms", "original_20it", "full_elliptic")
 
-# Contacts actually seen are ~4.5 per world (Kaggle T4 benchmark); these leave a wide margin without
-# reserving 20x too much memory (the cause of the out-of-memory failures at 32k worlds).
-CONTACTS_PER_WORLD = {"simplified": 16, "filtered": 24, "full": 24, "original": 24, "full_2ms": 24, "original_20it": 24, "full_elliptic": 24}
-NJMAX = 192  # constraint rows per world (contacts x up to 6 rows + joint limits + joint friction)
+# Contact buffer per world (Warp pools it across worlds; contacts past it are dropped). A free-moving arm makes ~4.5
+# contacts per world (Kaggle T4 benchmark), but a policy squeezing the cube and pressing the arm on the floor makes ~40
+# on average (v12): with 24 per world contacts were dropped, those worlds overflowed NJMAX=192 rows and never converged,
+# and as the GPU solver iterates until every world is done, nearly every substep ran the full 100 iterations
+# (24k -> 9k steps/s once the policy gripped). Too large reserves memory (out-of-memory failures at 32k worlds).
+CONTACTS_PER_WORLD = {"simplified": 16, "filtered": 24, "full": 24, "original": 64, "full_2ms": 24, "original_20it": 64, "full_elliptic": 24}
+NJMAX = 384  # constraint rows per world (contacts x up to 6 rows + joint limits + joint friction); v12's policy: <= 185
 
 
 @dataclass(frozen=True)
@@ -115,6 +118,12 @@ class WarpBatch:
             else:
                 for _ in range(self.cfg.n_substeps):
                     self.mjw.step(self.mw, self.dw)
+
+    def usage(self) -> dict:
+        """Fraction of the contact pool and of the per-world constraint rows in use (worst world); >= 1 means overflow."""
+        nefc = self.dw.nefc.numpy()
+        return dict(contacts_used=int(self.dw.nacon.numpy()[0]) / (self.nworld * self.pc.contacts()),
+                    rows_used=float(nefc.max()) / self.pc.njmax)
 
     def stats(self) -> dict:
         """Buffer use and solver convergence for the current state."""

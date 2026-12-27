@@ -73,6 +73,12 @@ class Timing(BaseCallback):
                        ep_rew_mean=float(np.mean([e["r"] for e in self.model.ep_info_buffer])),
                        grasp_rate=self.grasps / self.eps, success_rate=self.succ / self.eps,
                        steps_per_s=round((self.num_timesteps - self.step0) / (time.time() - self.t0)))
+            base = self.training_env.unwrapped if self.training_env is not None else None
+            if hasattr(base, "physics_usage"):          # >= 1: the contact pool / constraint rows overflowed
+                u = base.physics_usage()
+                row.update({k: round(v, 3) for k, v in u.items()})
+                if max(u.values()) >= 1:
+                    print("WARNING: physics buffers overflowed (contacts dropped):", u, flush=True)
             if self.n_stages:
                 row.update({f"stage{k}": round(float(self.stages[k]) / self.eps, 4) for k in range(1, self.n_stages + 1)})
             self.rows.append(row)
