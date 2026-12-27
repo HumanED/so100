@@ -48,6 +48,9 @@ class Reward:
     # <start_states> (made by tools/make_start_states.py), with state_init's keys set to the bank's "state_<key>".
     start_states: Optional[str] = None
     start_frac: float = 0.0
+    # > 0: FetchWarpEnv ends the episode at metrics["success"] and adds this x the steps left (what staying at success
+    # for the rest of the episode would have paid), so success needn't be held still until the time limit.
+    success_hold_value: float = 0.0
 
     def __init__(self, env):
         self.env = env
@@ -173,12 +176,17 @@ class StagedReward(Reward):
           only a light squeeze (too light to lift without the floor) was reliably paid -> floor 2.9 cm, and a quarter of
           episodes start part-way through the scripted pick-and-place (start_frac) so a real lift is experienced (v10). v10 resumed from v9 for 40 min: still held the cube on the floor, and from a scripted lifted or
           carrying state it went straight back to its floor grip -> half the episodes start scripted, trained from scratch
-          (v11)."""
+          (v11).
+      v11 from scratch: the bank's last states (cube over the goal, "carried" already latched) paid ~4400 for just
+          opening the jaws, against ~800 for a real grip; it learned to open the jaws wide everywhere and never reach
+          -> bank stops before the cube is over the goal, squeeze / lift states sampled 2x, and putting the cube down
+          ends the episode with a lump sum instead of 22 per step for idling (v12)."""
     episode_length = 200
     cube_start = (0.18, -0.20)
     goal = (-0.2, -0.25, 0.02)
     start_states = "staged.npz"   # the scripted pick-and-place, descent to lowering (tools/make_start_states.py)
     start_frac = 0.5              # of training episodes start part-way through it; left out of the stage rates
+    success_hold_value = 22.0     # putting it down ends the episode with 22 x the steps left (= staying placed)
     N_STAGES = 8
     STAGE_VALUES = (0.0, 1.0, 3.0, 4.0, 6.0, 9.0, 12.0, 16.0, 22.0)
     state_init = {"gripped": 0.0, "lifted": 0.0, "carried": 0.0, **{f"seen{k}": 0.0 for k in range(1, 9)}}

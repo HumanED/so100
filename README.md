@@ -50,6 +50,7 @@ about the reward rather than speed. Every measurement, including what failed (MJ
   pick-and-place reaches every stage (`tests/test_staged_reward.py`), and `eval_sb3.py` scores staged runs on the
   staged task. Half of training episodes start part-way through that scripted run (`Reward.start_frac`, states
   in `so_arm_warp/start_states/`, made by `tools/make_start_states.py`); they're left out of the logged rates.
+  Putting the cube down ends the episode with 22 for each step left (`Reward.success_hold_value`).
 - **Physics (`--physics`):**
   - `original_20it` (default): `SoFetchEnv`'s model and solver with 20 iterations instead of 100.
   - `full_elliptic`: 1.4× faster, also transfers.

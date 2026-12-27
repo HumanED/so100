@@ -72,6 +72,7 @@ class FetchWarpEnv:
         if self.start_frac > 0 and task.start_states:
             path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "start_states", task.start_states)
             self._bank = {k: torch.as_tensor(v, dtype=torch.float32, device=self.device) for k, v in np.load(path).items()}
+            self._bank.setdefault("weight", torch.ones(len(self._bank["qpos"]), device=self.device))
             if self._bank["qpos"].shape[1] != m.nq or self._bank["qvel"].shape[1] != m.nv:
                 raise ValueError(f"{path} was recorded for a different model (nq / nv)")
         self.scripted = torch.zeros(num_envs, dtype=torch.bool, device=self.device)   # this episode began from the bank
@@ -156,7 +157,7 @@ class FetchWarpEnv:
             b = self._bank
             pick = mask & (torch.rand(self.num_envs, generator=self.gen, device=self.device) < self.start_frac)
             if pick.any():
-                i = torch.randint(len(b["qpos"]), (int(pick.sum()),), generator=self.gen, device=self.device)
+                i = torch.multinomial(b["weight"], int(pick.sum()), replacement=True, generator=self.gen)
                 self.qpos[pick], self.qvel[pick], self.ctrl[pick] = b["qpos"][i], b["qvel"][i], b["ctrl"][i]
                 if self._act is not None:
                     self._act[pick] = b["act"][i]
@@ -197,6 +198,11 @@ class FetchWarpEnv:
         obs = torch.nan_to_num(self.obs)
         timeout = self.t >= self.episode_length
         done = timeout | bad
+        hold = self.reward_fn.success_hold_value
+        if hold > 0 and "success" in metrics:             # success ends the episode, paid as if held to the time limit
+            won = (metrics["success"] > 0) & ~bad
+            reward = reward + won * hold * (self.episode_length - self.t).clamp(min=0)
+            done = done | won
 
         metrics = dict(metrics, reward=reward)
         self.last_metrics = metrics                    # per-step values, read by the SB3 adapter

@@ -124,7 +124,7 @@ def test_warp_physics_pick_place():
     pytest.importorskip("mujoco_warp")
     from so_arm_warp.env import FetchWarpEnv
     from so_arm_warp.physics import PhysicsConfig
-    env = FetchWarpEnv(2, PhysicsConfig(case="original_20it"), reward="staged", device="cpu")
+    env = FetchWarpEnv(2, PhysicsConfig(case="original_20it"), reward="staged", device="cpu", start_frac=0.0)
     assert env.episode_length == 200
     env.reset()
     np.testing.assert_allclose(env.cube_pos[:, :2].numpy(), [[0.18, -0.20]] * 2, atol=1e-5)
@@ -134,14 +134,16 @@ def test_warp_physics_pick_place():
     first, ret = {}, 0.0
     for t, ctrl in enumerate(plan):
         a = torch.as_tensor((ctrl - env._center.numpy()) / env._half.numpy(), dtype=torch.float32)
-        _, r, done, _ = env.step(a.repeat(2, 1))
-        assert not done.any()
+        _, r, done, info = env.step(a.repeat(2, 1))
         m = env.last_metrics
         first.update({k: t for k in range(1, 9) if m[f"stage{k}"][0] > 0})
         ret = float(r[0])
+        if done.any():                                                     # putting it down ends the episode
+            break
     print("Warp: first reached at step:", first, "final reward", ret)
-    assert sorted(first) == [1, 2, 3, 4, 5, 6, 7, 8]
-    assert ret == pytest.approx(22.0, abs=1e-4)
+    assert sorted(first) == [1, 2, 3, 4, 5, 6, 7, 8] and done.all() and t == first[8]
+    assert not info["timeout"].any()                                       # a success, not a time-out
+    assert ret == pytest.approx(22.0 * (1 + 200 - (t + 1)), abs=1e-2)      # 22 now + 22 for each step left
 
 
 def test_scripted_starts():
@@ -159,6 +161,8 @@ def test_scripted_starts():
     np.testing.assert_allclose(env.qpos.numpy(), b["qpos"][row], atol=1e-6)
     np.testing.assert_allclose(env.obs[:, 19:22].numpy(), b["sites"][row, 0], atol=1e-6)   # observed jaw_site
     np.testing.assert_allclose(env.reward_fn.state["lifted"].numpy(), b["state_lifted"][row])
+    assert (b["state_carried"] == 0).all()                                 # no free "put it down at the goal" states
+    assert set(b["weight"][(b["stage"] >= 3) & (b["stage"] <= 5)]) == {2.0}
     lifted = np.flatnonzero(b["state_lifted"] > 0)
     idx = torch.as_tensor(lifted[np.linspace(0, len(lifted) - 1, n).astype(int)])  # spread over lift, carry, lower
     env.qpos[:], env.qvel[:], env.ctrl[:] = env._bank["qpos"][idx], env._bank["qvel"][idx], env._bank["ctrl"][idx]
