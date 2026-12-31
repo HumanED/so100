@@ -72,7 +72,8 @@ class Timing(BaseCallback):
             row = dict(minutes=round((time.time() - self.t0) / 60, 2), steps=self.num_timesteps,
                        ep_rew_mean=float(np.mean([e["r"] for e in self.model.ep_info_buffer])),
                        grasp_rate=self.grasps / self.eps, success_rate=self.succ / self.eps,
-                       steps_per_s=round((self.num_timesteps - self.step0) / (time.time() - self.t0)))
+                       steps_per_s=round((self.num_timesteps - self.step0) / (time.time() - self.t0)),
+                       rollout_frac=round(self.rollout_s / (time.time() - self.t0), 3))   # rest: PPO updates
             base = self.training_env.unwrapped if self.training_env is not None else None
             if hasattr(base, "physics_usage"):          # >= 1: the contact pool / constraint rows overflowed
                 u = base.physics_usage()
