@@ -142,9 +142,11 @@ class StagedReward(Reward):
                            squeezed), still parallel and centred             progress: centre + close
       3 -> 4  off floor    gripped, cube and fingertips 5 mm up    progress: height (per 5 mm) + not pressing
       4 -> 5  lift         gripped, cube and fingertips 3 cm up              progress: height (per 3 cm)
-      5 -> 6  halfway      gripped and off the floor, lifted at some point, cube past half the start-to-goal distance
-                                                                             progress: distance carried (linear)
-      6 -> 7  carry        gripped, lifted at some point, cube within 3 cm of the goal (x, y)   progress: closer (linear)
+      5 -> 6  halfway      gripped and 4 cm up now (carry height; lower is fine once it was over the goal), cube
+                           past half the start-to-goal distance
+                                                   progress: height up to 6 cm (50%) + distance carried (50%, linear)
+      6 -> 7  carry        gripped, cube within 3 cm of the goal (x, y), and 4 cm up when it first gets there (it may
+                           then lower it)                                    progress: closer (linear)
       7 -> 8  put down     carried, then released (no longer squeezing), cube on the floor at the goal and upright
                            (a face flat on the floor)                        progress (in 7): lower it
 
@@ -180,7 +182,11 @@ class StagedReward(Reward):
       v11 from scratch: the bank's last states (cube over the goal, "carried" already latched) paid ~4400 for just
           opening the jaws, against ~800 for a real grip; it learned to open the jaws wide everywhere and never reach
           -> bank stops before the cube is over the goal, squeeze / lift states sampled 2x, and putting the cube down
-          ends the episode with a lump sum instead of 22 per step for idling (v12)."""
+          ends the episode with a lump sum instead of 22 per step for idling (v12).
+      v12 from scratch, then resumed (~380M steps, 4096-8192 envs): grip ~99.7%, off floor up to 99.6%, but 3 cm lifts
+          < 1%. From scripted in-air states it dropped the cube to ~4 mm at once and swung it to the goal in ~5 steps
+          (~4300 per episode): once lifted, a low drag paid the full carry -> the halfway and carry stages need the cube
+          4 cm up now, stage-5 progress pays height up to 6 cm, and the scripted run lifts 8 cm (carries at 6-7) (v13)."""
     episode_length = 200
     cube_start = (0.18, -0.20)
     goal = (-0.2, -0.25, 0.02)
@@ -201,6 +207,8 @@ class StagedReward(Reward):
     squeeze_gap = 0.0405   # at most this gap counts as gripping; 4.1-4.4 cm just straddles the cube without force
     off_floor = 0.005      # first lift milestone: a gripped cube resting on the floor has its lowest corner within ~1 mm
     lift = 0.03
+    carry_height = 0.04    # halfway / over the goal need the cube this high now (v12 dragged it at ~4 mm)
+    carry_target = 0.06    # stage-5 progress: height from `lift` up to this
     over_goal = 0.03
     on_floor = 0.005
     upright = 0.97
@@ -235,8 +243,9 @@ class StagedReward(Reward):
         up = gripped & (height > self.off_floor)
         lifted = gripped & (height > self.lift)
         st["lifted"] = torch.maximum(st["lifted"], lifted.float())
-        halfway = up & (st["lifted"] > 0) & (to_goal < 0.5 * trip)
-        over = gripped & (st["lifted"] > 0) & (to_goal < self.over_goal)
+        high = gripped & (height > self.carry_height)
+        halfway = gripped & (high | (st["carried"] > 0)) & (st["lifted"] > 0) & (to_goal < 0.5 * trip)
+        over = gripped & (st["lifted"] > 0) & (to_goal < self.over_goal) & (high | (st["carried"] > 0))  # then lower
         st["carried"] = torch.maximum(st["carried"], over.float())
         placed = ((st["carried"] > 0) & ~gripped & (width > self.squeeze_gap) & (to_goal < self.over_goal)
                   & (cube_low < self.on_floor) & (flat > self.upright))
@@ -251,7 +260,8 @@ class StagedReward(Reward):
             0.5 * c((self.near - dist) / 0.015) + 0.5 * c((0.057 - width) / (0.057 - self.squeeze_gap)),  # 2: grip
             0.5 * c(height / self.off_floor) + 0.5 * (1 - c(pressing / self.press_scale)),          # 3: off floor
             c(height / self.lift),                                                                 # 4: lift
-            c((trip - to_goal) / (0.5 * trip)),                                                    # 5: to halfway
+            0.5 * c((height - self.lift) / (self.carry_target - self.lift))                        # 5: up, to halfway
+            + 0.5 * c((trip - to_goal) / (0.5 * trip)),
             c((0.5 * trip - to_goal) / (0.5 * trip - self.over_goal)),                             # 6: to the goal
             1 - c(cube_low / self.lift),                                                           # 7: lower
             torch.zeros_like(dist)]                                                                # 8: done

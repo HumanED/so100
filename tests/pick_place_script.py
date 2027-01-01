@@ -1,7 +1,7 @@
 """A scripted pick-and-place for the "staged" reward's task (cube at (0.18, -0.20), goal on the floor at (-0.2, -0.25)).
 
 IK keeps the jaws' closing direction parallel to a pair of cube faces (world x or y; the cube starts square to the
-axes) with the fingers roughly pointing down. Phases: reach + open, descend around the cube, close, lift 6 cm, carry
+axes) with the fingers roughly pointing down. Phases: reach + open, descend around the cube, close, lift 8 cm, carry
 to above the goal, lower, open, back off. ~115 steps of 40 ms. Used by tests/test_staged_reward.py; not a policy.
 
     plan = pick_place_plan(env)       # env: a reset SoFetchEnv set up with rewards.apply_task(env, "staged")
@@ -13,7 +13,7 @@ import numpy as np
 ARM = ["robot_Rotation", "robot_Pitch", "robot_Elbow", "robot_Wrist_Pitch", "robot_Wrist_Roll"]
 GRASP_OFFSET = np.array([-0.020, -0.085, 0.0])   # grasp point in the Fixed_Jaw frame (as ik_pick.py)
 JAW_OPEN, JAW_CLOSED = 0.8, 0.0                  # rad; ~5.7 cm gap open, the cube stops the jaw when closing
-HOVER = 0.06
+HOVER = 0.08   # the cube hangs ~1.5 cm below this: carried at 6-7 cm (staged reward v13 wants >= 4 cm)
 
 
 def min_jerk(s):

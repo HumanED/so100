@@ -58,7 +58,9 @@ def test_scripted_pick_place_climbs_every_stage():
     assert all(first[k] <= first[k + 1] for k in range(1, 8))
     assert len(plan) <= REWARDS["staged"].episode_length
     assert rewards[-1] == pytest.approx(22.0)                      # put down, released, upright
-    assert np.all(np.diff(rewards) > -0.3)                        # no big dips along a clean pick-and-place
+    # no big dips on the way up to "over the goal" (the script's arm sags carrying 6-7 cm high and drifts back out of
+    # the 3 cm goal circle before lowering the cube 2.8 cm from the goal, so stage 7 is lost there for a few steps)
+    assert np.all(np.diff(rewards[:first[7] + 1]) > -0.3)
     assert rewards.min() > -0.1 and rewards.max() <= 22                # barely nudges the cube before gripping
 
 
@@ -117,6 +119,32 @@ def test_tipping_the_cube_on_an_edge_is_not_lifting():
     assert stages(0.04) == (True, True)       # 4 cm up
     # v8 on exact physics: cube squeezed up between jaws whose tips stay pressed on the floor -> not lifted
     assert stages(0.04, tip_low=0.0) == (False, False)
+
+
+def test_a_low_carry_is_not_carrying():
+    """v12 touched 3 cm once, then dragged the cube at ~4 mm to the goal: halfway and over the goal need 4 cm now."""
+    from types import SimpleNamespace
+    t = lambda v: torch.tensor([v], dtype=torch.float64)
+    def stage(xy, height, carried=0.0):
+        cube = t([xy[0], xy[1], 0.02 + height])                             # upright, lowest face `height` up
+        env = SimpleNamespace(num_envs=1, device=torch.device("cpu"), cube_pos=cube,
+                              cube_quat=t([1.0, 0, 0, 0]), jaw_bottom=cube + t([-0.0195, 0, 0]),
+                              jaw_top=cube + t([0.0195, 0, 0]), jaw_pos=cube + t([-0.0195, 0, 0.015]),
+                              goal=t([-0.2, -0.25, 0.02]), arm_servo_error=torch.zeros(1, 5, dtype=torch.float64),
+                              tip_low=t(height + 0.01))
+        fn = REWARDS["staged"](env)
+        fn.reset(torch.ones(1, dtype=torch.bool))
+        fn.state["gripped"][:], fn.state["lifted"][:], fn.state["carried"][:] = 1.0, 1.0, carried
+        r, m = fn()
+        return max(k for k in range(1, 9) if fn.state[f"seen{k}"][0] > 0), float(r[0])
+    past_half, at_goal = (-0.1, -0.24), (-0.2, -0.25)
+    assert stage(past_half, 0.01)[0] == 4                 # lifted once, now dragged low: only "off floor"
+    assert stage(past_half, 0.035)[0] == 5                # 3.5 cm: lifted, not yet carry height
+    assert stage(past_half, 0.05)[0] == 6
+    assert stage(at_goal, 0.01)[0] == 4                   # arriving over the goal low isn't the carry stage
+    assert stage(at_goal, 0.05)[0] == 7
+    assert stage(at_goal, 0.01, carried=1.0)[0] == 7      # but once there high, lowering it keeps stage 7
+    assert stage(past_half, 0.032)[1] < stage(past_half, 0.038)[1] < stage(past_half, 0.045)[1]   # height pays
 
 
 def test_warp_physics_pick_place():
