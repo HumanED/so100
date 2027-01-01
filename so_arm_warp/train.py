@@ -22,12 +22,11 @@ from .env import FetchWarpEnv
 from .physics import CASES, PhysicsConfig
 from .ppo import PPO, PPOConfig
 from .rewards import REWARDS
-from .scene import FIXED_GOAL
 
 
 def train(run_name, out_dir="warp_out", case="original_20it", reward="default", num_envs=8192, total_steps=2_000_000_000,
           hours=None, save_every_steps=50_000_000, resume=None, device=None, seed=0, ls_iterations=50,
-          fixed_goal=FIXED_GOAL, ppo_cfg: PPOConfig = PPOConfig(), log_every=1):
+          fixed_goal="task", ppo_cfg: PPOConfig = PPOConfig(), log_every=1):
     torch.manual_seed(seed)
     run_dir = os.path.join(out_dir, run_name)
     os.makedirs(run_dir, exist_ok=True)
@@ -40,7 +39,8 @@ def train(run_name, out_dir="warp_out", case="original_20it", reward="default", 
         algo.ac.load_state_dict(ck["model"]); algo.opt.load_state_dict(ck["optimizer"])
         start_step = ck.get("step", 0)
         print(f"Resumed from {resume} at step {start_step:,}")
-    config = dict(run_name=run_name, case=case, reward=reward, num_envs=num_envs, seed=seed, fixed_goal=fixed_goal,
+    config = dict(run_name=run_name, case=case, reward=reward, num_envs=num_envs, seed=seed,
+                  fixed_goal=None if env._fixed_goal is None else env._fixed_goal.tolist(),
                   physics=asdict(phys), ppo=asdict(ppo_cfg), obs_size=env.obs_size, action_size=env.action_size)
     json.dump(config, open(os.path.join(run_dir, "config.json"), "w"), indent=2, default=list)
 
@@ -121,7 +121,7 @@ def main():
     p.add_argument("--random-goal", action="store_true")
     a = p.parse_args()
     train(a.run_name, a.out_dir, a.case, a.reward, a.num_envs, a.total_steps, a.hours, a.save_every_steps,
-          a.resume, a.device, a.seed, fixed_goal=None if a.random_goal else FIXED_GOAL)
+          a.resume, a.device, a.seed, fixed_goal=None if a.random_goal else "task")
 
 
 if __name__ == "__main__":

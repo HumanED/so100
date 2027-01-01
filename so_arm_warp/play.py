@@ -19,6 +19,7 @@ from .scene import ObsIndices
 
 from .physics import PhysicsConfig, build
 from .ppo import ActorCritic, PPOConfig
+from .rewards import REWARDS
 
 
 def load(path):
@@ -44,6 +45,9 @@ def main():
     m, fcfg = build(PhysicsConfig(**{**cfg["physics"], "case": case}))
     from .scene import settled_initial_state
     q0, v0, c0 = settled_initial_state(m, fcfg)
+    task = REWARDS[cfg["reward"]]                       # the reward's task settings (cube start, episode length)
+    if task.cube_start:
+        q0[ObsIndices.from_model(m).object_qpos[:2]] = task.cube_start
     d = mujoco.MjData(m)
     idx = ObsIndices.from_model(m)
     top, bottom = m.site("jaw_top_site").id, m.site("jaw_bottom_site").id
@@ -73,7 +77,7 @@ def main():
         d.qpos[:], d.qvel[:], d.ctrl[:] = q0, v0, c0
         mujoco.mj_forward(m, d)
         best_goal, grasped, lifted = 1e9, False, False
-        for _ in range(100):
+        for _ in range(task.episode_length or 100):
             t = time.time()
             act = ac.act_deterministic(torch.as_tensor(obs(), dtype=torch.float32)[None])[0].numpy()
             d.ctrl[:] = np.clip((lo + hi) / 2 + np.clip(act, -1, 1) * (hi - lo) / 2, lo, hi)

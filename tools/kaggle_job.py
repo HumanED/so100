@@ -8,6 +8,8 @@ Wraps the official Kaggle CLI (`pip install kaggle`). See docs/KAGGLE.md for set
     python tools/kaggle_job.py download so100-carl-rewards        # -> kaggle_results/so100-carl-rewards/
     python tools/kaggle_job.py submit --name so100-carl-rewards --resume-from so100-carl-rewards ...   # continue training
     python tools/kaggle_job.py submit --name so100-carl-focus --focus --exp carl-best:default    # one run on both T4s
+    python tools/kaggle_job.py submit --name so100-carl-profile --resume-from so100-carl-staged12r \
+        --script "tools/profile_physics.py --model '/kaggle/input/**/carl-staged-6/final.zip'"   # a script, not training
 
 Each job is a private Kaggle notebook running kaggle_train_warp.ipynb (SB3 PPO on MuJoCo Warp) on GPU T4 x2: up to
 two experiments, one per GPU ("variety"), or with --focus one experiment split across both GPUs (~1.45x faster). The code is cloned from --branch on GitHub, so push your branch (e.g. with a new reward) first.
@@ -66,14 +68,15 @@ def current_branch():
         return ""
 
 
-def config_cell(branch, hours, num_envs, experiments, resume, mode="variety"):
-    exps = ",\n".join(f'    dict(run_name="{r}", reward="{w}", case="{c}")' for r, w, c in experiments)
+def config_cell(branch, hours, num_envs, experiments, resume, mode="variety", ent_coef=0.0):
+    ent = f", ent_coef={ent_coef}" if ent_coef else ""
+    exps = ",\n".join(f'    dict(run_name="{r}", reward="{w}", case="{c}"{ent})' for r, w, c in experiments)
     res = ", ".join(f'"{k}": "{v}"' for k, v in resume.items())
     return (f'BRANCH = "{branch}"\n'
             f'MODE = "{mode}"                  # "variety": one experiment per T4 | "focus": one experiment on both T4s\n'
             f'HOURS = {hours}                      # stop each run after this long (Kaggle ends sessions at 12 h)\n'
             f'NUM_ENVS = {num_envs}                   # parallel envs per experiment\n'
-            f'EXPERIMENTS = [\n{exps},\n]\n'
+            + (f'EXPERIMENTS = [\n{exps},\n]\n' if exps else 'EXPERIMENTS = []\n') +
             f'RESUME = {{{res}}}                      # run_name -> checkpoint (used if the file exists)')
 
 
@@ -82,6 +85,10 @@ def submit(a):
     slug = a.name.lower()
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{4,49}", slug):
         sys.exit("--name: 5-50 characters, lowercase letters, digits and dashes")
+    if a.script:
+        return submit_script(a, user, slug)
+    if not a.exp:
+        sys.exit("give one or two --exp (or --script)")
     experiments = []
     for e in a.exp:
         parts = e.split(":")
@@ -102,7 +109,7 @@ def submit(a):
 
     nb = json.load(open(NOTEBOOK))
     idx = next(i for i, c in enumerate(nb["cells"]) if "EXPERIMENTS = [" in "".join(c["source"]))
-    nb["cells"][idx]["source"] = config_cell(a.branch, a.hours, a.num_envs, experiments, resume, mode)
+    nb["cells"][idx]["source"] = config_cell(a.branch, a.hours, a.num_envs, experiments, resume, mode, a.ent_coef)
     out = a.dir or tempfile.mkdtemp(prefix="kaggle_job_")
     os.makedirs(out, exist_ok=True)
     json.dump(nb, open(os.path.join(out, f"{slug}.ipynb"), "w"), indent=1)
@@ -113,7 +120,38 @@ def submit(a):
     print(f"Job '{user}/{slug}': branch {a.branch}, {a.hours} h, {a.num_envs} envs per experiment, "
           + ("focus (one experiment on both T4s)" if a.focus else "variety (one experiment per T4)"))
     for r, w, c in experiments:
-        print(f"  {r}: reward={w} case={c}" + (f" (resume from {resume[r]})" if r in resume else ""))
+        print(f"  {r}: reward={w} case={c}" + (f" ent_coef={a.ent_coef}" if a.ent_coef else "") + (f" (resume from {resume[r]})" if r in resume else ""))
+    if a.dry_run:
+        print("Dry run: job folder written to", out)
+        return
+    kaggle("kernels", "push", "-p", out, "--accelerator", a.accelerator)
+    print(f"Watch: https://www.kaggle.com/code/{user}/{slug}  |  python tools/kaggle_job.py status {slug}")
+
+
+SCRIPT_CELL = """import shlex
+r = subprocess.run([sys.executable, *shlex.split(SCRIPT), "--out-dir", OUT], cwd=SRC,
+                   stdout=open(os.path.join(OUT, "script.stdout"), "w"), stderr=subprocess.STDOUT)
+print(open(os.path.join(OUT, "script.stdout")).read()[-20000:])
+print("exit code", r.returncode)"""
+
+
+def submit_script(a, user, slug):
+    """Runs `python <script> --out-dir results` on the GPUs instead of training (the notebook's train cell swapped)."""
+    sources = [a.resume_from if "/" in a.resume_from else f"{user}/{a.resume_from}"] if a.resume_from else []
+    nb = json.load(open(NOTEBOOK))
+    idx = next(i for i, c in enumerate(nb["cells"]) if "EXPERIMENTS = [" in "".join(c["source"]))
+    nb["cells"][idx]["source"] = config_cell(a.branch, a.hours, a.num_envs, [], {}) + f"\nSCRIPT = {a.script!r}"
+    train = next(i for i, c in enumerate(nb["cells"]) if "procs = []" in "".join(c["source"]))
+    nb["cells"][train]["source"] = SCRIPT_CELL
+    nb["cells"] = [c for i, c in enumerate(nb["cells"]) if i <= train or "make_archive" in "".join(c["source"])]
+    out = a.dir or tempfile.mkdtemp(prefix="kaggle_job_")
+    os.makedirs(out, exist_ok=True)
+    json.dump(nb, open(os.path.join(out, f"{slug}.ipynb"), "w"), indent=1)
+    meta = {"id": f"{user}/{slug}", "title": slug, "code_file": f"{slug}.ipynb", "language": "python",
+            "kernel_type": "notebook", "is_private": True, "enable_gpu": True, "enable_internet": True,
+            "dataset_sources": [], "competition_sources": [], "kernel_sources": sources, "model_sources": []}
+    json.dump(meta, open(os.path.join(out, "kernel-metadata.json"), "w"), indent=2)
+    print(f"Job '{user}/{slug}': branch {a.branch}, script: {a.script}" + (f" (inputs: {sources})" if sources else ""))
     if a.dry_run:
         print("Dry run: job folder written to", out)
         return
@@ -151,12 +189,15 @@ def main():
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("submit", help="send a training job")
     s.add_argument("--name", required=True, help="job (notebook) name; reusing a name adds a new version")
-    s.add_argument("--exp", action="append", required=True, help="RUN_NAME:REWARD[:CASE], once or twice")
+    s.add_argument("--exp", action="append", help="RUN_NAME:REWARD[:CASE], once or twice")
+    s.add_argument("--script", default=None, help="run this repo script (with its args) instead of training; "
+                   "it gets --out-dir results, and --resume-from's output is mounted under /kaggle/input")
     s.add_argument("--case", default="original_20it", help="default physics case for --exp without one")
     s.add_argument("--branch", default=current_branch() or "main", help="GitHub branch to clone")
     s.add_argument("--hours", type=float, default=11.0)
     s.add_argument("--num-envs", type=int, default=8192)
     s.add_argument("--focus", action="store_true", help="train one --exp on both T4s (~1.45x faster) instead of one per T4")
+    s.add_argument("--ent-coef", type=float, default=0.0, help="PPO entropy bonus for every --exp (default 0)")
     s.add_argument("--resume-from", default=None, help="earlier job name whose results/models/<run>/final.zip to continue")
     s.add_argument("--accelerator", default="NvidiaTeslaT4")
     s.add_argument("--dir", default=None, help="where to write the job folder (default: a temp dir)")
